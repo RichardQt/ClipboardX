@@ -1,5 +1,6 @@
 pub mod preview;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use crate::icons::{
     AppIcon, app_icon, input_shield, is_blind_dragging, kit_icon, reset_blind_drag_click_guard,
     was_blind_drag_consumed,
 };
+use crate::selectable_text::TextSelectionState;
 use crate::shell::hover_preview_popup::HoverPreviewContent;
 use crate::state::AppRuntime;
 use crate::theme::{
@@ -90,11 +92,11 @@ pub enum PanelRequest {
     HideWindow,
     AfterPaste,
     OpenSettings,
-    OpenSettingsAbout,
     ToggleCompact,
     ToggleWindowPin,
     PinToScreen(ClipItemId),
     HoverPreview(Option<HoverPreviewRequest>),
+    CopyHoverPreviewSelection,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +174,7 @@ pub struct HistoryPanel {
     cached_image: Option<(ClipItemId, Arc<Image>)>,
     copied_feedback: Option<(String, Instant)>,
     copied_clear_task: Option<Task<()>>,
+    preview_selection: Rc<RefCell<TextSelectionState>>,
     vault_delete_confirm_task: Option<Task<()>>,
     /// Main key of the global hotkey currently held down during launch (e.g. `"v"` for `Alt+V`).
     /// While armed, search focus is deferred and repeat keystrokes for this key are swallowed so
@@ -294,6 +297,7 @@ impl HistoryPanel {
             cached_image: None,
             copied_feedback: None,
             copied_clear_task: None,
+            preview_selection: Rc::new(RefCell::new(TextSelectionState::default())),
             vault_delete_confirm_task: None,
             hotkey_release_guard: None,
         };
@@ -809,6 +813,7 @@ impl HistoryPanel {
             self.active_index = Some(clamped);
             self.alias_editing_id = None;
             self.context_menu = None;
+            self.preview_selection.borrow_mut().clear();
             self.list_state.scroll_to_reveal_item(clamped);
             if self.is_slim {
                 let req = self.hover_preview_request_for_index(clamped, true);
@@ -1362,6 +1367,12 @@ impl HistoryPanel {
                 cx.stop_propagation();
             }
             "escape" => {
+                if self.preview_selection.borrow().selected_text().is_some() {
+                    self.preview_selection.borrow_mut().clear();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if self.active_group.is_some() {
                     self.active_group = None;
                     self.fetch_limit = INITIAL_FETCH_LIMIT;
@@ -1376,6 +1387,17 @@ impl HistoryPanel {
                     (self.on_request)(PanelRequest::HideWindow);
                 }
                 cx.stop_propagation();
+            }
+            "c" if secondary => {
+                let selected = self.preview_selection.borrow().selected_text();
+                if let Some(selected) = selected {
+                    if self.runtime.copy_text_silently(selected) {
+                        self.record_copied_feedback("preview-copy-selection".to_owned(), cx);
+                    }
+                    cx.stop_propagation();
+                } else if self.is_slim {
+                    (self.on_request)(PanelRequest::CopyHoverPreviewSelection);
+                }
             }
             "\\" if secondary => {
                 self.toggle_compact(window, cx);
@@ -1579,19 +1601,6 @@ impl Render for HistoryPanel {
         let list_palette = palette.clone();
         let list_weak = cx.weak_entity();
         let window_pinned = self.window_pinned;
-        let update_state = self.runtime.update_status();
-        let has_update_badge = update_state.has_actionable_update();
-        let update_banner_info = if self.runtime.is_update_banner_dismissed() {
-            None
-        } else {
-            update_state.release_info().cloned()
-        };
-        let update_is_ready = matches!(
-            update_state,
-            crate::state::UpdateStatus::ReadyToRestart { .. }
-        );
-        let update_is_downloading =
-            matches!(update_state, crate::state::UpdateStatus::Downloading(_));
 
         let mut right_pane = if show_right || show_slim_locked_vault {
             Some(self.build_right_pane(
@@ -1750,17 +1759,15 @@ impl Render for HistoryPanel {
                                 }),
                             ))
                             .when(!(slim_visual && is_accounts), |el| {
-                                el.child(settings_topbar_icon_btn(
+                                el.child(clean_topbar_icon_btn(
                                     "btn-settings",
-                                    has_update_badge,
+                                    AppIcon::Settings,
+                                    palette.text_secondary,
+                                    None,
                                     &palette,
                                     slim_visual,
                                     cx.listener(|this, _, _, _| {
-                                        if this.runtime.update_status().has_actionable_update() {
-                                            (this.on_request)(PanelRequest::OpenSettingsAbout);
-                                        } else {
-                                            (this.on_request)(PanelRequest::OpenSettings);
-                                        }
+                                        (this.on_request)(PanelRequest::OpenSettings);
                                     }),
                                 ))
                             })
@@ -1807,7 +1814,13 @@ impl Render for HistoryPanel {
                                     } else {
                                         gpui_kit::transparent_black()
                                     })
-                                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                                    .hover(|s| {
+                                        s.bg(if active {
+                                            palette.bg_selected_hover()
+                                        } else {
+                                            palette.bg_hover
+                                        })
+                                    })
                                     .flex()
                                     .items_center()
                                     .text_size(px(spx(ui_scale, 11.0)))
@@ -1897,11 +1910,11 @@ impl Render for HistoryPanel {
                                                 gpui_kit::transparent_black()
                                             })
                                             .hover(|s| {
-                                                if group_active {
-                                                    s
+                                                s.bg(if group_active {
+                                                    palette.accent_blue_soft_hover()
                                                 } else {
-                                                    s.bg(palette.bg_hover)
-                                                }
+                                                    palette.bg_hover
+                                                })
                                             })
                                             .text_size(px(10.0))
                                             .line_height(px(13.0))
@@ -1940,175 +1953,6 @@ impl Render for HistoryPanel {
                         )
                     }),
             )
-            // 2.5 In-App Update Notification Banner (dismissible per session)
-            .when_some(update_banner_info, |el, info| {
-                let banner_bg = if update_is_ready {
-                    palette.accent_blue_soft
-                } else {
-                    palette.accent_green_soft
-                };
-                let accent_fg = if update_is_ready {
-                    palette.accent_blue
-                } else {
-                    palette.accent_green
-                };
-                let title_str = if update_is_ready {
-                    t!("settings.about.banner_ready", version = info.version).to_string()
-                } else if update_is_downloading {
-                    t!("settings.about.banner_downloading", version = info.version).to_string()
-                } else {
-                    t!("settings.about.banner_available", version = info.version).to_string()
-                };
-                let summary_opt = if slim_visual || update_is_ready || update_is_downloading {
-                    None
-                } else {
-                    info.headline_note()
-                };
-                let cta_label = if update_is_ready {
-                    t!("settings.about.banner_restart_btn").to_string()
-                } else {
-                    t!("settings.about.banner_view_btn").to_string()
-                };
-                let rt_dismiss = Rc::clone(&self.runtime);
-                let rt_apply = Rc::clone(&self.runtime);
-                let on_req_banner = Rc::clone(&self.on_request);
-                let on_req_cta = Rc::clone(&self.on_request);
-
-                el.child(
-                    div()
-                        .w_full()
-                        .px(px(if slim_visual { 8.0 } else { 12.0 }))
-                        .pb(px(6.0))
-                        .child(
-                            div()
-                                .id("main-update-banner")
-                                .w_full()
-                                .h(px(28.0))
-                                .pl(px(10.0))
-                                .pr(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(banner_bg)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                    reset_blind_drag_click_guard();
-                                })
-                                .on_click(move |_, _, _| {
-                                    if !was_blind_drag_consumed() {
-                                        (on_req_banner)(PanelRequest::OpenSettingsAbout);
-                                    }
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(app_icon(AppIcon::NewVer, 12.0, accent_fg))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(10.5))
-                                                .line_height(px(14.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(accent_fg)
-                                                .child(title_str),
-                                        )
-                                        .when_some(summary_opt, |row, summary| {
-                                            row.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(10.5))
-                                                    .line_height(px(14.0))
-                                                    .text_color(palette.text_muted)
-                                                    .child("·"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(10.5))
-                                                    .line_height(px(14.0))
-                                                    .text_color(palette.text_secondary)
-                                                    .child(summary),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .id("main-update-banner-cta")
-                                                .cursor_pointer()
-                                                .px(px(7.0))
-                                                .py(px(2.0))
-                                                .rounded(px(5.0))
-                                                .bg(accent_fg)
-                                                .text_size(px(9.5))
-                                                .line_height(px(13.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(palette.accent_on_primary)
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    reset_blind_drag_click_guard();
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if !was_blind_drag_consumed() {
-                                                        if update_is_ready {
-                                                            if let Ok(true) =
-                                                                rt_apply.apply_staged_update()
-                                                            {
-                                                                cx.quit();
-                                                            }
-                                                        } else {
-                                                            (on_req_cta)(
-                                                                PanelRequest::OpenSettingsAbout,
-                                                            );
-                                                        }
-                                                    }
-                                                })
-                                                .child(cta_label),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("main-update-banner-dismiss")
-                                                .cursor_pointer()
-                                                .size(px(18.0))
-                                                .rounded(px(4.0))
-                                                .hover(|s| s.bg(palette.bg_hover))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    reset_blind_drag_click_guard();
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if !was_blind_drag_consumed() {
-                                                        rt_dismiss.dismiss_update_banner();
-                                                    }
-                                                })
-                                                .child(app_icon(
-                                                    AppIcon::Close,
-                                                    9.0,
-                                                    palette.text_muted,
-                                                )),
-                                        ),
-                                ),
-                        ),
-                )
-            })
             // 3. History List + Right Preview Pane
             .child(
                 div()
@@ -2392,7 +2236,13 @@ impl HistoryPanel {
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                    .hover(|s| {
+                        s.bg(if active {
+                            palette.accent_blue_soft_hover()
+                        } else {
+                            palette.bg_hover
+                        })
+                    })
                     .px(px(8.0))
                     .py(px(5.0))
                     .flex()
@@ -2445,7 +2295,13 @@ impl HistoryPanel {
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                    .hover(|s| {
+                        s.bg(if active {
+                            palette.accent_blue_soft_hover()
+                        } else {
+                            palette.bg_hover
+                        })
+                    })
                     .px(px(8.0))
                     .py(px(5.0))
                     .flex()
@@ -3144,9 +3000,7 @@ impl HistoryPanel {
                 if was_blind_drag_consumed() {
                     return;
                 }
-                let payload = ClipboardPayload::Text { plain: text };
-                let _ =
-                    PlatformBridge::write_clipboard(runtime_snippet.platform.as_ref(), &payload);
+                let _ = runtime_snippet.copy_text_silently(text);
                 let _ = weak_snippet.update(cx, |panel, cx| {
                     panel.record_copied_feedback(key.to_string(), cx);
                 });
@@ -3240,6 +3094,13 @@ impl HistoryPanel {
                 let _ = runtime_del.service.delete_item(id);
                 runtime_del.notify_ui(crate::state::UiEvent::HistoryUpdated);
             }),
+            text_selection: Rc::clone(&self.preview_selection),
+            on_selection_change: {
+                let weak_sel = cx.weak_entity();
+                Rc::new(move |_win, cx| {
+                    let _ = weak_sel.update(cx, |_, cx| cx.notify());
+                })
+            },
         };
 
         let active_ocr_tag = self.runtime.active_ocr_short_name();
@@ -3327,7 +3188,13 @@ impl HistoryPanel {
                 } else {
                     palette.bg_elevated
                 })
-                .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                .hover(|s| {
+                    s.bg(if active {
+                        palette.accent_blue_soft_hover()
+                    } else {
+                        palette.bg_hover
+                    })
+                })
                 .text_size(px(11.0))
                 .line_height(px(14.0))
                 .font_weight(if active {
@@ -3363,7 +3230,13 @@ impl HistoryPanel {
                     } else {
                         palette.bg_elevated
                     })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                    .hover(|s| {
+                        s.bg(if active {
+                            palette.accent_blue_soft_hover()
+                        } else {
+                            palette.bg_hover
+                        })
+                    })
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -3991,7 +3864,9 @@ fn render_clip_row(
     } = props;
     let row_stride =
         (LayoutSpec::LIST_ROW_HEIGHT * ui_scale).round() + (4.0 * ui_scale).round().max(3.0);
-    let row_bg = if is_active {
+    let row_bg = if is_active && is_pointer_hovered {
+        palette.bg_selected_hover()
+    } else if is_active {
         palette.bg_selected
     } else if is_pointer_hovered {
         palette.bg_hover
@@ -4159,6 +4034,7 @@ fn render_clip_row(
         })
         .child(
             div()
+                .relative()
                 .size_full()
                 .rounded(px(9.0))
                 .bg(row_bg)
@@ -4168,6 +4044,20 @@ fn render_clip_row(
                 .flex()
                 .items_center()
                 .gap(px(10.0))
+                .when(is_active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(2.5))
+                            .top_0()
+                            .bottom_0()
+                            .my_auto()
+                            .w(px(2.5))
+                            .h(px(18.0))
+                            .rounded(px(99.0))
+                            .bg(palette.accent_blue),
+                    )
+                })
                 .child(left_slot)
                 .child(
                     div()
@@ -4261,7 +4151,13 @@ fn pin_window_topbar_btn(
         .flex_shrink_0()
         .rounded(px(7.0))
         .bg(bg)
-        .hover(|s| s.bg(palette.bg_hover))
+        .hover(|s| {
+            s.bg(if pinned {
+                palette.accent_blue_soft_hover()
+            } else {
+                palette.bg_hover
+            })
+        })
         .flex()
         .items_center()
         .justify_center()
@@ -4277,49 +4173,6 @@ fn pin_window_topbar_btn(
         .into_any_element()
 }
 
-fn settings_topbar_icon_btn(
-    id: &'static str,
-    show_update_dot: bool,
-    palette: &ThemePalette,
-    slim: bool,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let box_sz = if slim { 24.0 } else { 26.0 };
-    let ic_sz = if slim { 12.0 } else { 13.0 };
-    div()
-        .id(id)
-        .relative()
-        .cursor_pointer()
-        .size(px(box_sz))
-        .flex_shrink_0()
-        .rounded(px(7.0))
-        .hover(|s| s.bg(palette.bg_hover))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, |_, _, _| {
-            reset_blind_drag_click_guard();
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(app_icon(AppIcon::Settings, ic_sz, palette.text_secondary))
-        .when(show_update_dot, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top(px(3.0))
-                    .right(px(3.0))
-                    .size(px(6.0))
-                    .rounded(px(999.0))
-                    .bg(palette.accent_green),
-            )
-        })
-        .into_any_element()
-}
-
 fn clean_topbar_icon_btn(
     id: &'static str,
     icon: AppIcon,
@@ -4331,6 +4184,7 @@ fn clean_topbar_icon_btn(
 ) -> AnyElement {
     let box_sz = if slim { 24.0 } else { 26.0 };
     let ic_sz = if slim { 12.0 } else { 13.0 };
+    let has_accent_bg = bg_opt.is_some();
     div()
         .id(id)
         .cursor_pointer()
@@ -4338,7 +4192,13 @@ fn clean_topbar_icon_btn(
         .flex_shrink_0()
         .rounded(px(7.0))
         .bg(bg_opt.unwrap_or_else(gpui_kit::transparent_black))
-        .hover(|s| s.bg(palette.bg_hover))
+        .hover(|s| {
+            s.bg(if has_accent_bg {
+                palette.accent_blue_soft_hover()
+            } else {
+                palette.bg_hover
+            })
+        })
         .flex()
         .items_center()
         .justify_center()

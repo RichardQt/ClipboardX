@@ -64,6 +64,7 @@ preview:
   alias_placeholder: "按 F2 / Ctrl+M 添加备注别名..."
   alias_save: "保存"
   copy: "复制"
+  copy_selection: "复制选中"
   copied: "已复制"
   edit: "编辑"
   delete: "删除"

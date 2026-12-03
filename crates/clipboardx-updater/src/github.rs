@@ -10,12 +10,12 @@ use crate::manifest::{
 };
 
 const DEFAULT_GITHUB_RELEASES_URL: &str =
-    "https://api.github.com/repos/GXSZone/ClipboardX/releases";
-const DEFAULT_GITHUB_LATEST_WEB_URL: &str = "https://github.com/GXSZone/ClipboardX/releases/latest";
+    "https://api.github.com/repos/RichardQt/ClipboardX/releases";
+const DEFAULT_GITHUB_LATEST_WEB_URL: &str = "https://github.com/RichardQt/ClipboardX/releases/latest";
 const DEFAULT_GITHUB_RELEASE_TAG_BASE_URL: &str =
-    "https://github.com/GXSZone/ClipboardX/releases/tag";
+    "https://github.com/RichardQt/ClipboardX/releases/tag";
 const DEFAULT_GITHUB_DOWNLOAD_BASE_URL: &str =
-    "https://github.com/GXSZone/ClipboardX/releases/download";
+    "https://github.com/RichardQt/ClipboardX/releases/download";
 
 #[derive(Debug, Deserialize)]
 struct GitHubReleaseDto {
@@ -348,7 +348,7 @@ mod tests {
         assets.insert(
             "windows-x86_64".to_owned(),
             ManifestAsset {
-                url: "https://github.com/GXSZone/ClipboardX/releases/download/v0.2.0/clipboardx-windows-x86_64.zip".to_owned(),
+                url: "https://github.com/RichardQt/ClipboardX/releases/download/v0.2.0/clipboardx-windows-x86_64.zip".to_owned(),
                 sha256_hex: sha.to_owned(),
                 signature_hex: sig_hex,
                 size_bytes: 4096,
@@ -387,18 +387,18 @@ mod tests {
     fn extracts_release_tag_from_redirect_url() {
         assert_eq!(
             extract_release_tag_from_url(
-                "https://github.com/GXSZone/ClipboardX/releases/tag/v0.2.0"
+                "https://github.com/RichardQt/ClipboardX/releases/tag/v0.2.0"
             ),
             Some("v0.2.0".to_owned())
         );
         assert_eq!(
             extract_release_tag_from_url(
-                "https://github.com/GXSZone/ClipboardX/releases/tag/v0.2.0/?foo=1"
+                "https://github.com/RichardQt/ClipboardX/releases/tag/v0.2.0/?foo=1"
             ),
             Some("v0.2.0".to_owned())
         );
         assert_eq!(
-            extract_release_tag_from_url("https://github.com/GXSZone/ClipboardX/releases"),
+            extract_release_tag_from_url("https://github.com/RichardQt/ClipboardX/releases"),
             None
         );
     }
@@ -411,7 +411,7 @@ mod tests {
         ));
         assert!(!is_generic_placeholder_notes("• 新增收藏功能", "0.3.2"));
 
-        let body = "### ✨ 新功能\n- **收藏功能**：支持星标收藏\n- 修复若干问题\n\n**Full Changelog**: https://github.com/GXSZone/ClipboardX/compare/v0.3.1...v0.3.2";
+        let body = "### ✨ 新功能\n- **收藏功能**：支持星标收藏\n- 修复若干问题\n\n**Full Changelog**: https://github.com/RichardQt/ClipboardX/compare/v0.3.1...v0.3.2";
         let extracted = extract_notes_from_release_body(body);
         assert_eq!(
             extracted.as_deref(),

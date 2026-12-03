@@ -158,7 +158,7 @@ mod tests {
         let info = UpdateReleaseInfo {
             version: "0.3.2".to_owned(),
             published_at: "2026-12-03T08:48:00Z".to_owned(),
-            release_url: "https://github.com/GXSZone/ClipboardX/releases/tag/v0.3.2".to_owned(),
+            release_url: "https://github.com/RichardQt/ClipboardX/releases/tag/v0.3.2".to_owned(),
             notes: "### ✨ 新功能\n• **收藏升级**：全面替换为收藏与星标\n- 第二条说明\n**Full Changelog**: https://example.com".to_owned(),
             download_url: "https://example.com/app.zip".to_owned(),
             sha256_hex: "aa".repeat(32),

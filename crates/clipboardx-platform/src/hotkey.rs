@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clipboardx_model::{HotkeyEventKind, HotkeyTriggerMode, PlatformError};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -152,13 +152,19 @@ impl HookDecision {
     };
 }
 
+/// Auto-repeat keydown events arrive every ~30-500ms while a key is physically held;
+/// if a swallowed VK sees no event for > 1.2s its paired `KEYUP` was lost (e.g. UAC / lock
+/// screen / elevated window focus switch) and must self-heal rather than permanently stick.
+#[cfg(any(target_os = "windows", test))]
+const SWALLOWED_VK_STALE_TIMEOUT: Duration = Duration::from_millis(1200);
+
 /// Pure-Rust runtime hook state machine: matches overridden `Win+*` shortcuts, suppresses
 /// auto-repeat and paired `KEYUP`, skips self-injected masks, and never blocks security keys.
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct HookDecisionEngine {
     bindings: Vec<HookBinding>,
-    swallowed_vks: Vec<u32>,
+    swallowed_vks: Vec<(u32, Instant)>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -171,6 +177,10 @@ impl HookDecisionEngine {
     }
 
     pub(crate) fn process(&mut self, input: RawKeyInput) -> HookDecision {
+        self.process_at(input, Instant::now())
+    }
+
+    pub(crate) fn process_at(&mut self, input: RawKeyInput, now: Instant) -> HookDecision {
         if input.is_injected_self {
             return HookDecision::PASS;
         }
@@ -180,7 +190,7 @@ impl HookDecisionEngine {
         }
 
         if !input.is_key_down {
-            if let Some(pos) = self.swallowed_vks.iter().position(|&vk| vk == input.vk) {
+            if let Some(pos) = self.swallowed_vks.iter().position(|&(vk, _)| vk == input.vk) {
                 self.swallowed_vks.swap_remove(pos);
                 return HookDecision {
                     suppress: true,
@@ -192,6 +202,9 @@ impl HookDecisionEngine {
         }
 
         if is_modifier_vk(input.vk) {
+            // Prune any stale swallowed entries whose KEYUP was lost during UAC/lock/elevated switch.
+            self.swallowed_vks
+                .retain(|&(_, ts)| now.saturating_duration_since(ts) < SWALLOWED_VK_STALE_TIMEOUT);
             return HookDecision::PASS;
         }
 
@@ -203,16 +216,26 @@ impl HookDecisionEngine {
             return HookDecision::PASS;
         };
 
-        if self.swallowed_vks.contains(&input.vk) {
-            // Suppress OS auto-repeat while the user holds the shortcut key down.
+        if let Some((_, last_ts)) = self.swallowed_vks.iter_mut().find(|(vk, _)| *vk == input.vk) {
+            if now.saturating_duration_since(*last_ts) < SWALLOWED_VK_STALE_TIMEOUT {
+                // Suppress OS auto-repeat while the user holds the shortcut key down.
+                *last_ts = now;
+                return HookDecision {
+                    suppress: true,
+                    send_win_mask: false,
+                    emit: None,
+                };
+            }
+            // Stale entry whose KEYUP was lost: treat this as a fresh trigger and refresh timestamp.
+            *last_ts = now;
             return HookDecision {
                 suppress: true,
-                send_win_mask: false,
-                emit: None,
+                send_win_mask: binding.modifiers.win,
+                emit: Some(binding.event),
             };
         }
 
-        self.swallowed_vks.push(input.vk);
+        self.swallowed_vks.push((input.vk, now));
         HookDecision {
             suppress: true,
             send_win_mask: binding.modifiers.win,
@@ -679,6 +702,21 @@ impl HotkeyTriggerStateMachine {
     /// without disturbing an active hotkey hold-to-peek session.
     pub fn mark_shown(&mut self) {
         self.visible = true;
+    }
+
+    /// Re-anchors the hold timer after synchronous panel opening completes so window creation /
+    /// swap-in latency is never miscounted as a user long-hold that hides a freshly shown panel.
+    pub fn refresh_hold_timer(&mut self, now: Instant) {
+        if self.visible && self.hold_session_active {
+            self.pressed_at = Some(now);
+        }
+    }
+
+    /// Promotes an active `SmartHybrid` hold session directly to persistent visible mode when the
+    /// quick tap already completed before the polling tick ran.
+    pub fn clear_hold_session(&mut self) {
+        self.hold_session_active = false;
+        self.pressed_at = None;
     }
 }
 
@@ -1294,5 +1332,74 @@ mod tests {
             TriggerOutcome::Hide
         );
         assert!(!sm.is_visible());
+    }
+
+    #[test]
+    fn smart_hybrid_refresh_hold_timer_prevents_slow_window_open_from_self_hiding() {
+        let mut sm = HotkeyTriggerStateMachine::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            sm.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
+            TriggerOutcome::Show
+        );
+        // Simulate a 320ms synchronous cold open_window stall exceeding hold_threshold_ms (260ms).
+        let after_open = t0 + Duration::from_millis(320);
+        sm.refresh_hold_timer(after_open);
+        // Next poll 32ms later sees keys already released -> must keep panel open, not hide it.
+        assert_eq!(
+            sm.on_modifier_tick(
+                HotkeyTriggerMode::SmartHybrid,
+                false,
+                260,
+                after_open + Duration::from_millis(32)
+            ),
+            TriggerOutcome::None
+        );
+        assert!(sm.is_visible());
+    }
+
+    #[test]
+    fn hook_engine_self_heals_stale_swallowed_vk_after_lost_keyup() {
+        let mut engine = HookDecisionEngine::new(vec![HookBinding {
+            event: HotkeyEventKind::TogglePanelPressed,
+            modifiers: WIN_ONLY,
+            vk: 0x56, // V
+        }]);
+        let t0 = Instant::now();
+
+        let first = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                is_injected_self: false,
+                physical_mods: WIN_ONLY,
+            },
+            t0,
+        );
+        assert_eq!(first.emit, Some(HotkeyEventKind::TogglePanelPressed));
+
+        // Immediate auto-repeat (+120ms) is still suppressed.
+        let repeat = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                is_injected_self: false,
+                physical_mods: WIN_ONLY,
+            },
+            t0 + Duration::from_millis(120),
+        );
+        assert_eq!(repeat.emit, None);
+
+        // If KEYUP was lost (e.g. UAC / elevated window), pressing Win+V again later must still fire.
+        let recovered = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                is_injected_self: false,
+                physical_mods: WIN_ONLY,
+            },
+            t0 + Duration::from_millis(1500),
+        );
+        assert_eq!(recovered.emit, Some(HotkeyEventKind::TogglePanelPressed));
     }
 }

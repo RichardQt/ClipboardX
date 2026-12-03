@@ -325,7 +325,9 @@ pub fn render_vault_list_row(
     let spx = |base: f32| ((base * ui_scale) * 2.0).round() / 2.0;
     let row_stride = (clipboardx_model::LayoutSpec::LIST_ROW_HEIGHT * ui_scale).round()
         + (4.0 * ui_scale).round().max(3.0);
-    let row_bg = if is_active {
+    let row_bg = if is_active && is_pointer_hovered {
+        palette.bg_selected_hover()
+    } else if is_active {
         palette.bg_selected
     } else if is_pointer_hovered {
         palette.bg_hover
@@ -371,6 +373,7 @@ pub fn render_vault_list_row(
         })
         .child(
             div()
+                .relative()
                 .size_full()
                 .rounded(px(9.0))
                 .bg(row_bg)
@@ -380,6 +383,20 @@ pub fn render_vault_list_row(
                 .flex()
                 .items_center()
                 .gap(px(9.0))
+                .when(is_active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(2.5))
+                            .top_0()
+                            .bottom_0()
+                            .my_auto()
+                            .w(px(2.5))
+                            .h(px(18.0))
+                            .rounded(px(99.0))
+                            .bg(palette.accent_blue),
+                    )
+                })
                 .child(
                     div()
                         .size(px(26.0))
@@ -1387,7 +1404,7 @@ fn render_editor_card(
                                     .py(px(2.0))
                                     .rounded(px(5.0))
                                     .bg(palette.accent_blue_soft)
-                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .hover(|s| s.bg(palette.accent_blue_soft_hover()))
                                     .text_size(px(9.0))
                                     .line_height(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)

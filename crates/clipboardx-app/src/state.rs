@@ -15,7 +15,7 @@ use clipboardx_core::{
 use clipboardx_model::{
     AppConfig, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardXError,
     ForegroundWindowToken, HotkeyEventKind, PasteActionMode, PlatformBridge, SecretStore,
-    UpdateClient, UpdateReleaseInfo, VaultEntry,
+    VaultEntry,
 };
 use clipboardx_ocr::{
     InstalledOcrPlugin, OcrPluginManager, native_provider, resolve_active_provider,
@@ -29,10 +29,7 @@ use clipboardx_platform::{
     sync_launch_at_startup,
 };
 use clipboardx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore, crypto::CryptoKeys};
-use clipboardx_updater::{
-    GitHubUpdateClient, apply_atomic_binary_replacement, can_self_update_directory,
-    cleanup_stale_backup, current_platform_key, download_and_verify_release,
-};
+use clipboardx_updater::cleanup_stale_backup;
 use gpui_kit::{Image, ImageFormat};
 use rust_i18n::t;
 
@@ -51,43 +48,6 @@ pub enum HotkeySlot {
     Toggle,
     Compact,
     Pause,
-}
-
-/// Runtime state machine for zero-telemetry background & manual software updates.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum UpdateStatus {
-    #[default]
-    Idle,
-    Checking,
-    UpToDate,
-    Available(UpdateReleaseInfo),
-    Downloading(UpdateReleaseInfo),
-    ReadyToRestart {
-        info: UpdateReleaseInfo,
-        staged_binary: PathBuf,
-    },
-    AppliedPendingRelaunch(String),
-    Error(String),
-}
-
-impl UpdateStatus {
-    /// Returns the active release metadata across `Available`, `Downloading`, and `ReadyToRestart`.
-    pub fn release_info(&self) -> Option<&UpdateReleaseInfo> {
-        match self {
-            Self::Available(info) | Self::Downloading(info) | Self::ReadyToRestart { info, .. } => {
-                Some(info)
-            }
-            _ => None,
-        }
-    }
-
-    /// Returns whether an actionable update should surface subtle indicators in the UI.
-    pub fn has_actionable_update(&self) -> bool {
-        matches!(
-            self,
-            Self::Available(_) | Self::Downloading(_) | Self::ReadyToRestart { .. }
-        )
-    }
 }
 
 /// Download & SHA-256 verification state machine for the optional RapidOCR ONNX plugin.
@@ -141,7 +101,6 @@ pub struct AppRuntime {
     vault_db_path: PathBuf,
     blobs_dir: PathBuf,
     thumbs_dir: PathBuf,
-    updates_dir: PathBuf,
     config_store: ConfigStore,
     pub config: Arc<Mutex<AppConfig>>,
     pub service: ClipboardService,
@@ -150,8 +109,6 @@ pub struct AppRuntime {
     ocr_tx: Sender<ClipItemId>,
     ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
-    update_status: Arc<Mutex<UpdateStatus>>,
-    update_banner_dismissed: AtomicBool,
     pub platform: Arc<DesktopPlatformBridge>,
     capture_gate: CaptureGate,
     pub suppressor: SelfWriteSuppressor,
@@ -259,23 +216,7 @@ impl AppRuntime {
             }
         };
 
-        let startup_cfg = shared_config
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or_else(|_| AppConfig::default());
-
         let ocr_download_status = Arc::new(Mutex::new(OcrDownloadStatus::Idle));
-        let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
-        let updates_dir = paths.updates_dir.clone();
-
-        if startup_cfg.background_auto_update {
-            spawn_startup_update_check(
-                startup_cfg.update_channel,
-                startup_cfg.ignored_update_version.clone(),
-                Arc::clone(&update_status),
-                ui_tx.clone(),
-            );
-        }
 
         spawn_background_maintenance(
             service.clone(),
@@ -291,7 +232,6 @@ impl AppRuntime {
             vault_db_path: paths.vault_db_path,
             blobs_dir: paths.blobs_dir,
             thumbs_dir,
-            updates_dir,
             config_store,
             config: shared_config,
             service,
@@ -300,8 +240,6 @@ impl AppRuntime {
             ocr_tx,
             ocr_in_flight,
             ocr_download_status,
-            update_status,
-            update_banner_dismissed: AtomicBool::new(false),
             platform,
             capture_gate: gate,
             suppressor,
@@ -563,6 +501,92 @@ impl AppRuntime {
                 let _ = store.save(&cfg_snap);
             });
         }
+    }
+
+    /// Quietly persists the user's manually resized main-panel width (tracked independently
+    /// for slim vs. dual mode) and shared height without triggering a UI config-refresh cycle.
+    pub fn save_panel_custom_geometry(&self, is_slim: bool, width: f32, height: f32) {
+        let clamped_w = if is_slim {
+            (width.round() as i32).clamp(
+                i32::from(AppConfig::PANEL_SLIM_WIDTH_MIN),
+                i32::from(AppConfig::PANEL_SLIM_WIDTH_MAX),
+            ) as u16
+        } else {
+            (width.round() as i32).clamp(
+                i32::from(AppConfig::PANEL_DUAL_WIDTH_MIN),
+                i32::from(AppConfig::PANEL_DUAL_WIDTH_MAX),
+            ) as u16
+        };
+        let clamped_h = (height.round() as i32).clamp(
+            i32::from(AppConfig::PANEL_HEIGHT_MIN),
+            i32::from(AppConfig::PANEL_HEIGHT_MAX),
+        ) as u16;
+
+        let to_save = if let Ok(mut cfg) = self.config.lock() {
+            let cur_w = if is_slim {
+                cfg.panel_custom_slim_width
+            } else {
+                cfg.panel_custom_dual_width
+            };
+            let changed = cur_w != Some(clamped_w) || cfg.panel_custom_height != Some(clamped_h);
+            if !changed {
+                return;
+            }
+            if is_slim {
+                cfg.panel_custom_slim_width = Some(clamped_w);
+            } else {
+                cfg.panel_custom_dual_width = Some(clamped_w);
+            }
+            cfg.panel_custom_height = Some(clamped_h);
+            Some(cfg.clone())
+        } else {
+            None
+        };
+
+        if let Some(cfg_snap) = to_save {
+            let store = self.config_store.clone();
+            thread::spawn(move || {
+                let _ = store.save(&cfg_snap);
+            });
+        }
+    }
+
+    /// Quietly persists the user's custom hover preview height (`160..=560px`) or resets it to
+    /// `None` (adaptive height) on double-click without triggering a full UI refresh.
+    pub fn save_hover_preview_custom_height(&self, height: Option<f32>) {
+        let next = height.map(|h| {
+            (h.round() as i32).clamp(
+                i32::from(AppConfig::HOVER_PREVIEW_HEIGHT_MIN),
+                i32::from(AppConfig::HOVER_PREVIEW_HEIGHT_MAX),
+            ) as u16
+        });
+
+        let to_save = if let Ok(mut cfg) = self.config.lock() {
+            if cfg.hover_preview_custom_height == next {
+                return;
+            }
+            cfg.hover_preview_custom_height = next;
+            Some(cfg.clone())
+        } else {
+            None
+        };
+
+        if let Some(cfg_snap) = to_save {
+            let store = self.config_store.clone();
+            thread::spawn(move || {
+                let _ = store.save(&cfg_snap);
+            });
+        }
+    }
+
+    /// Writes `text` directly to the OS clipboard while suppressing self-capture so partial
+    /// text selections never pollute clipboard history or cause the list to jump.
+    pub fn copy_text_silently(&self, text: String) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let payload = ClipboardPayload::Text { plain: text };
+        PlatformBridge::write_clipboard(self.platform.as_ref(), &payload).is_ok()
     }
 
     pub fn remember_foreground_window(&self) {
@@ -1008,151 +1032,6 @@ impl AppRuntime {
     pub fn session_diagnostics(&self) -> DesktopSessionDiagnostics {
         collect_session_diagnostics()
     }
-
-    pub fn can_self_update(&self) -> bool {
-        std::env::current_exe()
-            .map(|p| can_self_update_directory(&p))
-            .unwrap_or(false)
-    }
-
-    pub fn update_status(&self) -> UpdateStatus {
-        self.update_status
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn is_update_banner_dismissed(&self) -> bool {
-        self.update_banner_dismissed.load(Ordering::Acquire)
-    }
-
-    pub fn dismiss_update_banner(&self) {
-        self.update_banner_dismissed.store(true, Ordering::Release);
-        self.notify_ui(UiEvent::UpdateStateChanged);
-    }
-
-    pub fn ignore_update_version(&self, version: &str) {
-        let normalized = version.trim().trim_start_matches(['v', 'V']).to_owned();
-        if !normalized.is_empty() {
-            self.update_config(|cfg| {
-                cfg.ignored_update_version = Some(normalized);
-            });
-        }
-        if let Ok(mut s) = self.update_status.lock() {
-            *s = UpdateStatus::Idle;
-        }
-        self.update_banner_dismissed.store(true, Ordering::Release);
-        self.notify_ui(UiEvent::UpdateStateChanged);
-    }
-
-    pub fn check_updates_manual(&self) {
-        if let Ok(mut s) = self.update_status.lock() {
-            if matches!(*s, UpdateStatus::Checking | UpdateStatus::Downloading(_)) {
-                return;
-            }
-            *s = UpdateStatus::Checking;
-        }
-        self.update_banner_dismissed.store(false, Ordering::Release);
-        self.notify_ui(UiEvent::UpdateStateChanged);
-
-        let channel = self.snapshot_config().update_channel;
-        let status_arc = Arc::clone(&self.update_status);
-        let ui_tx = self.ui_tx.clone();
-        thread::Builder::new()
-            .name("clipboardx-update-check".to_owned())
-            .spawn(move || {
-                let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-                let next = match client.check_latest(channel) {
-                    Ok(Some(info)) => UpdateStatus::Available(info),
-                    Ok(None) => UpdateStatus::UpToDate,
-                    Err(err) => UpdateStatus::Error(err.to_string()),
-                };
-                if let Ok(mut s) = status_arc.lock() {
-                    *s = next;
-                }
-                let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-            })
-            .ok();
-    }
-
-    pub fn download_update_async(&self, info: UpdateReleaseInfo) {
-        if let Ok(mut s) = self.update_status.lock() {
-            if matches!(*s, UpdateStatus::Downloading(_)) {
-                return;
-            }
-            *s = UpdateStatus::Downloading(info.clone());
-        }
-        self.update_banner_dismissed.store(false, Ordering::Release);
-        self.notify_ui(UiEvent::UpdateStateChanged);
-
-        let staging_dir = self.updates_dir.clone();
-        let status_arc = Arc::clone(&self.update_status);
-        let ui_tx = self.ui_tx.clone();
-        thread::Builder::new()
-            .name("clipboardx-update-download".to_owned())
-            .spawn(move || {
-                let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-                let exe_name = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_owned))
-                    .unwrap_or_else(|| {
-                        if cfg!(target_os = "windows") {
-                            "clipboardx-app.exe".to_owned()
-                        } else {
-                            "clipboardx-app".to_owned()
-                        }
-                    });
-                let next = match download_and_verify_release(
-                    &info,
-                    &staging_dir,
-                    client.public_key_hex(),
-                    current_platform_key(),
-                    &exe_name,
-                ) {
-                    Ok(staged_binary) => UpdateStatus::ReadyToRestart {
-                        info,
-                        staged_binary,
-                    },
-                    Err(err) => UpdateStatus::Error(err.to_string()),
-                };
-                if let Ok(mut s) = status_arc.lock() {
-                    *s = next;
-                }
-                let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-            })
-            .ok();
-    }
-
-    pub fn apply_staged_update(&self) -> Result<bool, ClipboardXError> {
-        let staged = match self.update_status() {
-            UpdateStatus::ReadyToRestart {
-                info,
-                staged_binary,
-            } => (info.version, staged_binary),
-            _ => return Ok(false),
-        };
-
-        let target = std::env::current_exe().map_err(|err| {
-            ClipboardXError::Updater(clipboardx_model::UpdaterError::Install(err.to_string()))
-        })?;
-        match apply_atomic_binary_replacement(&staged.1, &target) {
-            Ok(_) => {
-                let relaunched = std::process::Command::new(&target).spawn().is_ok();
-                if let Ok(mut s) = self.update_status.lock() {
-                    *s = UpdateStatus::AppliedPendingRelaunch(staged.0);
-                }
-                self.notify_ui(UiEvent::UpdateStateChanged);
-                Ok(relaunched)
-            }
-            Err(err) => {
-                if let Ok(mut s) = self.update_status.lock() {
-                    *s = UpdateStatus::Error(err.to_string());
-                }
-                self.notify_ui(UiEvent::UpdateStateChanged);
-                Err(ClipboardXError::Updater(err))
-            }
-        }
-    }
 }
 
 fn download_rapidocr_manifest_and_install(
@@ -1182,45 +1061,6 @@ fn download_rapidocr_manifest_and_install(
             }
         })
         .map_err(|err| err.to_string())
-}
-
-fn spawn_startup_update_check(
-    channel: clipboardx_model::UpdateChannel,
-    ignored_version: Option<String>,
-    status_arc: Arc<Mutex<UpdateStatus>>,
-    ui_tx: Sender<UiEvent>,
-) {
-    thread::Builder::new()
-        .name("clipboardx-startup-update".to_owned())
-        .spawn(move || {
-            thread::sleep(Duration::from_secs(12));
-            {
-                let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-                match client.check_latest(channel) {
-                    Ok(Some(info)) => {
-                        let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
-                        let is_ignored = ignored_version.as_deref().is_some_and(|ign| {
-                            ign.trim()
-                                .trim_start_matches(['v', 'V'])
-                                .eq_ignore_ascii_case(clean_found)
-                        });
-                        if !is_ignored {
-                            if let Ok(mut s) = status_arc.lock() {
-                                *s = UpdateStatus::Available(info);
-                            }
-                            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        // Offline or rate-limited checks remain quiet during startup.
-                        tracing::debug!(error = %err, "background update check skipped");
-                    }
-                }
-            }
-            clipboardx_platform::trim_process_working_set();
-        })
-        .ok();
 }
 
 fn spawn_background_maintenance(

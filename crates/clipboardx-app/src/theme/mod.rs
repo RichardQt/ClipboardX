@@ -204,6 +204,19 @@ impl ThemePalette {
         }
     }
 
+    /// Hover surface for an already-selected row/tab/card derived from SSOT tokens so hovering
+    /// a selected element never drops or greys out its active highlight.
+    pub fn bg_selected_hover(&self) -> Hsla {
+        let boost = if self.is_dark { 0.14 } else { 0.12 };
+        lerp_hsla(self.bg_selected, self.accent_blue, boost)
+    }
+
+    /// Hover surface for blue-tinted active pills/action chips derived from SSOT tokens.
+    pub fn accent_blue_soft_hover(&self) -> Hsla {
+        let boost = if self.is_dark { 0.18 } else { 0.14 };
+        lerp_hsla(self.accent_blue_soft, self.accent_blue, boost)
+    }
+
     /// Smoothly interpolates every semantic color token between two themes for the
     /// 280ms dark/light hot theme cross-fade.
     pub fn lerp(from: &Self, to: &Self, t: f32) -> Self {
@@ -270,12 +283,6 @@ impl MotionSpec {
 
     /// Global dark/light theme cross-fade duration.
     pub const THEME_CROSSFADE_MS: f32 = 280.0;
-
-    /// Settings view enter and exit transition durations and offsets.
-    pub const SETTINGS_ENTER_MS: f32 = 220.0;
-    pub const SETTINGS_ENTER_SLIDE_X: f32 = 16.0;
-    pub const SETTINGS_EXIT_MS: f32 = 220.0;
-    pub const SETTINGS_EXIT_SLIDE_X: f32 = -12.0;
 
     /// Smart hover preview card entrance duration and horizontal slide offset.
     pub const IMAGE_HOVER_ENTER_MS: f32 = 150.0;

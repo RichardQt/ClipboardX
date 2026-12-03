@@ -9,30 +9,37 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use clipboardx_model::{
-    CapsuleExpandTrigger, ClipItemId, ClipKind, HotkeyEventKind, LayoutSpec, PlatformBridge,
-    SettingsTab, SmartSubtype, WindowBlurBehavior, WindowPopupPosition,
+    AppConfig, CapsuleExpandTrigger, ClipItemId, ClipKind, HotkeyEventKind, HotkeyTriggerMode,
+    LayoutSpec, PlatformBridge, SmartSubtype, WindowBlurBehavior, WindowPopupPosition,
 };
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     HoverPopupPlacement, TrayAction, WindowResizeEdge, apply_own_window_visual_bounds,
     bring_own_window_to_front, configure_custom_shadow_window, configure_transient_popup_window,
-    cursor_monitor_work_area, cursor_screen_pos, cursor_screen_y, is_any_mouse_button_down,
-    is_cursor_over_hover_preview, is_cursor_over_own_window, is_hotkey_any_key_held,
-    is_hotkey_main_key_held, is_left_mouse_button_down, move_own_window_visual_to,
-    own_window_monitor_work_area, own_window_visual_origin, own_window_visual_rect,
-    position_hover_preview_popup, predict_clamped_visual_origin, remember_own_window_hwnd,
-    reset_hover_preview_popup_hwnd, reset_transient_popup_hwnd, resize_own_window_clamped,
-    set_own_window_topmost, snap_capsule_after_drag, trim_process_working_set,
+    cursor_monitor_work_area, cursor_screen_pos, cursor_screen_y, hide_own_window_keep_state,
+    is_any_mouse_button_down, is_cursor_over_hover_preview, is_cursor_over_own_window,
+    is_hotkey_any_key_held, is_hotkey_main_key_held, is_left_mouse_button_down,
+    move_own_window_visual_to, own_window_monitor_work_area, own_window_visual_origin,
+    own_window_visual_rect, position_hover_preview_popup, predict_clamped_visual_origin,
+    remember_own_window_hwnd, reset_hover_preview_popup_hwnd, reset_own_window_hwnd,
+    reset_transient_popup_hwnd, resize_own_window_clamped, set_own_window_topmost,
+    snap_capsule_after_drag, trim_process_working_set,
 };
 #[cfg(target_os = "windows")]
 use clipboardx_platform::{
-    begin_native_window_resize, hide_hover_preview_popup, is_own_process_foreground,
+    apply_pin_sticker_outer_bounds, begin_native_window_resize, begin_pin_sticker_drag,
+    bind_newly_created_hover_preview_hwnd, bind_newly_created_own_window_hwnd,
+    bind_newly_created_tray_popup_hwnd, hide_hover_preview_popup, is_cursor_over_tray_popup,
+    is_own_process_foreground, is_tray_popup_foreground, monitor_work_area_for_point,
+    primary_monitor_work_area, register_newly_created_pin_sticker_hwnd, show_pin_sticker_window,
+    snapshot_own_process_hwnds, unregister_pin_sticker_hwnd,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, CursorStyle, Entity, Image,
-    ImageFormat, MouseButton, Render, ResizeEdge, Task, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, point, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, CursorStyle, DisplayId, Entity,
+    Image, ImageFormat, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    Render, ResizeEdge, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, div, point, px, size,
 };
 
 use crate::history::preview::PreparedPreview;
@@ -47,10 +54,10 @@ use crate::shell::capsule::{
 };
 use crate::shell::hover_preview_popup::{
     HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
-    HoverPreviewPopupView, HoverPreviewSpec, compute_spec_geometry,
+    HoverPreviewPopupView, HoverPreviewSpec, compute_spec_geometry_with_custom_height,
 };
 use crate::shell::pin_sticker::{
-    PinStickerPayload, PinStickerView, compute_pin_base_size, next_cascade_offset,
+    PIN_CARD_RADIUS, PinStickerPayload, PinStickerView, compute_pin_base_size, next_cascade_offset,
     pin_window_total_size,
 };
 use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuView};
@@ -78,12 +85,6 @@ const HOVER_BRIDGE_GRACE_MS: u64 = 140;
 pub const WINDOW_SHADOW_MARGIN: f32 = 52.0;
 #[cfg(not(target_os = "windows"))]
 pub const WINDOW_SHADOW_MARGIN: f32 = 0.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActivePage {
-    History,
-    Settings,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatingStage {
@@ -248,6 +249,254 @@ pub(crate) fn compute_popup_visual_origin(input: PopupPositionInput) -> Option<(
                 let y = (wt + (wb - wt - phys_h) / 2).clamp(min_y, max_y);
                 Some((x, y))
             }
+        }
+    }
+}
+
+/// Matches a physical monitor work area `(left, top, right, bottom)` against GPUI's reported
+/// display `visible_bounds` to recover both the exact `DisplayId` and that monitor's DPI scale.
+#[cfg(any(target_os = "windows", test))]
+fn match_display_for_physical_work_area(
+    displays: &[(DisplayId, Bounds<gpui_kit::Pixels>)],
+    phys_work: (i32, i32, i32, i32),
+) -> Option<(DisplayId, f32)> {
+    let (wl, wt, wr, wb) = phys_work;
+    let phys_w = (wr - wl) as f32;
+    let phys_h = (wb - wt) as f32;
+    if phys_w <= 0.0 || phys_h <= 0.0 {
+        return None;
+    }
+    for &(id, vb) in displays {
+        let log_w = f32::from(vb.size.width);
+        let log_h = f32::from(vb.size.height);
+        if log_w <= 0.0 || log_h <= 0.0 {
+            continue;
+        }
+        let scale = phys_w / log_w;
+        if !(0.5..=4.0).contains(&scale) {
+            continue;
+        }
+        let left_err = (f32::from(vb.origin.x) * scale - wl as f32).abs();
+        let top_err = (f32::from(vb.origin.y) * scale - wt as f32).abs();
+        let height_err = (log_h * scale - phys_h).abs();
+        if left_err <= 3.0 && top_err <= 3.0 && height_err <= 3.0 {
+            return Some((id, scale));
+        }
+    }
+    None
+}
+
+/// Converts a physical visual origin & size on a monitor with `scale` into exact GPUI outer
+/// logical `WindowBounds` (including symmetric transparent shadow padding).
+#[cfg(any(target_os = "windows", test))]
+fn build_window_bounds_from_physical_visual(
+    vis_x: i32,
+    vis_y: i32,
+    phys_w: i32,
+    phys_h: i32,
+    shadow_margin_logical: f32,
+    scale: f32,
+) -> WindowBounds {
+    let safe_scale = scale.max(0.5);
+    let shadow_pad = (shadow_margin_logical * safe_scale).round() as i32;
+    let outer_x = vis_x - shadow_pad;
+    let outer_y = vis_y - shadow_pad;
+    let total_w = phys_w.max(24) + shadow_pad * 2;
+    let total_h = phys_h.max(24) + shadow_pad * 2;
+    WindowBounds::Windowed(Bounds::new(
+        point(
+            px(outer_x as f32 / safe_scale),
+            px(outer_y as f32 / safe_scale),
+        ),
+        size(
+            px(total_w as f32 / safe_scale),
+            px(total_h as f32 / safe_scale),
+        ),
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn should_skip_gpui_activate_for_alt_hold(cfg: &AppConfig) -> bool {
+    cfg.hotkey_trigger_mode == HotkeyTriggerMode::HoldToPeek
+        && cfg.toggle_hotkey.to_ascii_uppercase().contains("ALT")
+        && is_hotkey_any_key_held(&cfg.toggle_hotkey)
+}
+
+/// Computes physical visual origin `(vis_x, vis_y)` and side (`on_left`) for the hover preview
+/// canvas relative to `main_rect` inside `work_area` (matching `position_hover_preview_popup`
+/// so multi-monitor negative-coordinate displays never flip sides on first open).
+#[cfg(any(target_os = "windows", test))]
+fn compute_hover_preview_physical_placement(
+    main_rect: (i32, i32, i32, i32),
+    work_area: (i32, i32, i32, i32),
+    placement: HoverPopupPlacement,
+) -> (i32, i32, bool) {
+    let (main_l, main_t, main_r, main_b) = main_rect;
+    let (wl, wt, wr, wb) = work_area;
+    let canvas_w = placement.phys_canvas_w.max(24);
+    let canvas_h = placement.phys_canvas_h.max(24);
+    let card_w = placement.phys_card_w.clamp(24, canvas_w);
+    let card_h = placement.phys_card_h.clamp(24, canvas_h);
+    let gap = placement.gap_phys.max(0);
+
+    let fits_left = main_l - gap - card_w >= wl + 4;
+    let fits_right = main_r + gap + card_w <= wr - 4;
+    let on_left = fits_left || !fits_right;
+    let vis_x = if on_left {
+        main_l - gap - canvas_w
+    } else {
+        main_r + gap
+    };
+    let anchor_y = placement.phys_row_center_y.clamp(main_t, main_b);
+    let min_vis_y = wt + 6;
+    let max_vis_y = (wb - 6 - card_h).max(min_vis_y);
+    let vis_y = (anchor_y - card_h / 2).clamp(min_vis_y, max_vis_y);
+    (vis_x, vis_y, on_left)
+}
+
+/// Computes physical visual origin `(vis_x, vis_y)` for the tray context menu beside `(anchor_x, anchor_y)`
+/// clamped strictly inside `work_area`, matching `configure_transient_popup_window`.
+#[cfg(any(target_os = "windows", test))]
+fn compute_tray_menu_physical_origin(
+    anchor_x: i32,
+    anchor_y: i32,
+    vis_w: i32,
+    vis_h: i32,
+    work_area: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (wl, wt, wr, wb) = work_area;
+    let gap = 8;
+    let preferred_y = if anchor_y - vis_h - gap >= wt {
+        anchor_y - vis_h - gap
+    } else {
+        anchor_y + gap
+    };
+    let preferred_x = anchor_x - vis_w / 2;
+    let min_x = wl + gap;
+    let max_x = (wr - vis_w - gap).max(min_x);
+    let min_y = wt + gap;
+    let max_y = (wb - vis_h - gap).max(min_y);
+    (
+        preferred_x.clamp(min_x, max_x),
+        preferred_y.clamp(min_y, max_y),
+    )
+}
+
+struct InitialPanelPlacement {
+    bounds: WindowBounds,
+    display_id: Option<DisplayId>,
+    #[cfg(target_os = "windows")]
+    expected_scale: f32,
+    #[cfg(target_os = "windows")]
+    phys_visual_origin: Option<(i32, i32)>,
+}
+
+/// Resolves initial `WindowBounds` and target `DisplayId` before calling `cx.open_window`,
+/// preventing the panel from ever appearing centered on the primary screen before relocation.
+fn resolve_initial_panel_placement(
+    cfg: &AppConfig,
+    visual_w: f32,
+    visual_h: f32,
+    cx: &App,
+) -> InitialPanelPlacement {
+    let pad = WINDOW_SHADOW_MARGIN * 2.0;
+
+    #[cfg(target_os = "windows")]
+    {
+        let cursor_pos = cursor_screen_pos();
+        let cursor_work = cursor_monitor_work_area();
+        let remembered_work = cfg
+            .remembered_window_origin
+            .and_then(|(x, y)| monitor_work_area_for_point(x, y));
+        let primary_work = primary_monitor_work_area();
+        let fallback_work = remembered_work.or(primary_work);
+
+        let target_work = match cfg.popup_position {
+            WindowPopupPosition::RememberLast if cfg.remembered_window_origin.is_some() => {
+                remembered_work.or(primary_work).or(cursor_work)
+            }
+            _ => cursor_work.or(primary_work),
+        };
+
+        let displays: Vec<(DisplayId, Bounds<gpui_kit::Pixels>)> = cx
+            .displays()
+            .into_iter()
+            .map(|d| (d.id(), d.visible_bounds()))
+            .collect();
+        let (display_id, expected_scale) = target_work
+            .and_then(|work| match_display_for_physical_work_area(&displays, work))
+            .map(|(id, scale)| (Some(id), scale))
+            .unwrap_or((None, 1.0));
+
+        let phys_w = (visual_w * expected_scale).round() as i32;
+        let phys_h = (visual_h * expected_scale).round() as i32;
+        let phys_margin = (DOCK_MARGIN_LOGICAL * expected_scale).round() as i32;
+        let phys_visual_origin = compute_popup_visual_origin(PopupPositionInput {
+            mode: cfg.popup_position,
+            phys_w,
+            phys_h,
+            margin: phys_margin,
+            cursor_pos,
+            cursor_work_area: cursor_work,
+            remembered_origin: cfg.remembered_window_origin,
+            fallback_work_area: fallback_work,
+        });
+
+        let bounds = if let Some((px_x, px_y)) = phys_visual_origin {
+            build_window_bounds_from_physical_visual(
+                px_x,
+                px_y,
+                phys_w,
+                phys_h,
+                WINDOW_SHADOW_MARGIN,
+                expected_scale,
+            )
+        } else {
+            WindowBounds::centered(size(px(visual_w + pad), px(visual_h + pad)), cx)
+        };
+
+        InitialPanelPlacement {
+            bounds,
+            display_id,
+            expected_scale,
+            phys_visual_origin,
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(display) = cx.primary_display() {
+            let vb = display.visible_bounds();
+            let wl = f32::from(vb.origin.x).round() as i32;
+            let wt = f32::from(vb.origin.y).round() as i32;
+            let wr = (f32::from(vb.origin.x) + f32::from(vb.size.width)).round() as i32;
+            let wb = (f32::from(vb.origin.y) + f32::from(vb.size.height)).round() as i32;
+            let work = Some((wl, wt, wr, wb));
+            if let Some((lx, ly)) = compute_popup_visual_origin(PopupPositionInput {
+                mode: cfg.popup_position,
+                phys_w: visual_w.round() as i32,
+                phys_h: visual_h.round() as i32,
+                margin: DOCK_MARGIN_LOGICAL.round() as i32,
+                cursor_pos: None,
+                cursor_work_area: work,
+                remembered_origin: cfg.remembered_window_origin,
+                fallback_work_area: work,
+            }) {
+                return InitialPanelPlacement {
+                    bounds: WindowBounds::Windowed(Bounds::new(
+                        point(
+                            px(lx as f32 - WINDOW_SHADOW_MARGIN),
+                            px(ly as f32 - WINDOW_SHADOW_MARGIN),
+                        ),
+                        size(px(visual_w + pad), px(visual_h + pad)),
+                    )),
+                    display_id: Some(display.id()),
+                };
+            }
+        }
+        InitialPanelPlacement {
+            bounds: WindowBounds::centered(size(px(visual_w + pad), px(visual_h + pad)), cx),
+            display_id: None,
         }
     }
 }
@@ -450,25 +699,6 @@ fn compute_slim_collapse_target(
     (tx, ty, to_local_x, to_local_y)
 }
 
-/// Bidirectional main-panel <-> settings page transition (`220ms`).
-#[derive(Debug, Clone, Copy)]
-struct PageTransition {
-    to_settings: bool,
-    started_at: Instant,
-    duration_ms: f32,
-}
-
-impl PageTransition {
-    fn raw_progress(&self, now: Instant) -> f32 {
-        (now.saturating_duration_since(self.started_at).as_secs_f32() * 1000.0 / self.duration_ms)
-            .clamp(0.0, 1.0)
-    }
-
-    fn eased_progress(&self, now: Instant) -> f32 {
-        ease_out_expo_cubic(self.raw_progress(now))
-    }
-}
-
 /// Global 280ms theme color cross-fade.
 #[derive(Debug, Clone)]
 struct ThemeTransition {
@@ -481,6 +711,7 @@ struct ThemeTransition {
 enum ShellAction {
     Panel(PanelRequest),
     CapsuleExpandFull,
+    CloseSettingsWindow,
 }
 
 fn sync_native_shadow_region(window: &Window, visual_radius: f32) {
@@ -512,7 +743,6 @@ fn resize_visual_window(window: &mut Window, visual_w: f32, visual_h: f32) {
 pub struct AppWorkspaceView {
     runtime: Rc<AppRuntime>,
     on_action: Rc<dyn Fn(ShellAction)>,
-    page: ActivePage,
     stage: FloatingStage,
     capsule_expand_trigger: CapsuleExpandTrigger,
     window_pinned: bool,
@@ -520,9 +750,6 @@ pub struct AppWorkspaceView {
     capsule_placement: CapsulePlacement,
     free_capsule_panel_offset: Option<(i32, i32)>,
     history_snapshot_dirty: bool,
-    was_slim_before_settings: bool,
-    pre_settings_origin: Option<(i32, i32)>,
-    settings_settled_origin: Option<(i32, i32)>,
     pre_expand_origin: Option<(i32, i32)>,
     expanded_settled_origin: Option<(i32, i32)>,
     is_focused: bool,
@@ -531,10 +758,11 @@ pub struct AppWorkspaceView {
     hover_left_at: Option<Instant>,
     suppress_hover_until_leave: bool,
     history: Entity<HistoryPanel>,
-    settings: Option<Entity<SettingsView>>,
     drag: BlindDragTracker,
 
     window_geom_task: Option<Task<()>>,
+    resize_persist_task: Option<Task<()>>,
+    programmatic_resize_until: Option<Instant>,
     pending_stage_transition: bool,
     locked_shell_rect: Option<(f32, f32, f32, f32)>,
     frame_scheduled: bool,
@@ -548,8 +776,6 @@ pub struct AppWorkspaceView {
     active_ui_scale_percent: u16,
     rendered_palette: ThemePalette,
     theme_transition: Option<ThemeTransition>,
-
-    page_transition: Option<PageTransition>,
 }
 
 impl AppWorkspaceView {
@@ -578,7 +804,6 @@ impl AppWorkspaceView {
         Self {
             runtime,
             on_action,
-            page: ActivePage::History,
             stage: FloatingStage::FullPanel,
             capsule_expand_trigger: cfg.capsule_expand_trigger,
             window_pinned: false,
@@ -589,9 +814,6 @@ impl AppWorkspaceView {
             },
             free_capsule_panel_offset: None,
             history_snapshot_dirty: false,
-            was_slim_before_settings: false,
-            pre_settings_origin: None,
-            settings_settled_origin: None,
             pre_expand_origin: None,
             expanded_settled_origin: None,
             is_focused: true,
@@ -600,9 +822,10 @@ impl AppWorkspaceView {
             hover_left_at: None,
             suppress_hover_until_leave: false,
             history,
-            settings: None,
             drag: BlindDragTracker::default(),
             window_geom_task: None,
+            resize_persist_task: None,
+            programmatic_resize_until: Some(Instant::now() + Duration::from_millis(400)),
             pending_stage_transition: false,
             locked_shell_rect: None,
             frame_scheduled: false,
@@ -614,24 +837,106 @@ impl AppWorkspaceView {
             active_ui_scale_percent: cfg.normalized_ui_scale_percent(),
             rendered_palette,
             theme_transition: None,
-            page_transition: None,
         }
     }
 
-    pub fn is_on_settings(&self) -> bool {
-        self.page == ActivePage::Settings
-    }
-
     fn dual_width(&self) -> f32 {
-        self.runtime.snapshot_config().scaled_dual_width()
+        self.runtime.snapshot_config().effective_dual_width()
     }
 
     fn slim_width(&self) -> f32 {
-        self.runtime.snapshot_config().scaled_slim_width()
+        self.runtime.snapshot_config().effective_slim_width()
     }
 
     fn base_height(&self) -> f32 {
-        self.runtime.snapshot_config().scaled_window_height()
+        self.runtime.snapshot_config().effective_window_height()
+    }
+
+    fn mark_programmatic_resize(&mut self, duration_ms: u64) {
+        self.programmatic_resize_until =
+            Some(Instant::now() + Duration::from_millis(duration_ms));
+        self.resize_persist_task = None;
+    }
+
+    /// Captures and immediately saves any manual edge-drag resize on the main history panel
+    /// before switching between slim/dual modes, opening settings, collapsing, or hiding.
+    pub fn flush_custom_panel_size(&mut self, window: &Window, cx: &App) {
+        if self.stage != FloatingStage::FullPanel
+            || self.is_morphing_or_locked()
+            || self
+                .programmatic_resize_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        let pad = WINDOW_SHADOW_MARGIN * 2.0;
+        let cur_w = (f32::from(window.viewport_size().width) - pad).round();
+        let cur_h = (f32::from(window.viewport_size().height) - pad).round();
+        let is_slim = self.history.read(cx).is_slim();
+        let min_w = if is_slim {
+            f32::from(AppConfig::PANEL_SLIM_WIDTH_MIN)
+        } else {
+            f32::from(AppConfig::PANEL_DUAL_WIDTH_MIN)
+        };
+        let min_h = f32::from(AppConfig::PANEL_HEIGHT_MIN);
+        if cur_w < min_w || cur_h < min_h {
+            return;
+        }
+        let expected_w = if is_slim {
+            self.slim_width()
+        } else {
+            self.dual_width()
+        };
+        let expected_h = self.base_height();
+        if (cur_w - expected_w).abs() >= 2.0 || (cur_h - expected_h).abs() >= 2.0 {
+            self.resize_persist_task = None;
+            self.runtime
+                .save_panel_custom_geometry(is_slim, cur_w, cur_h);
+        }
+    }
+
+    fn maybe_schedule_custom_panel_size_persist(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.stage != FloatingStage::FullPanel
+            || self.is_morphing_or_locked()
+            || self
+                .programmatic_resize_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        let pad = WINDOW_SHADOW_MARGIN * 2.0;
+        let cur_w = (f32::from(window.viewport_size().width) - pad).round();
+        let cur_h = (f32::from(window.viewport_size().height) - pad).round();
+        let is_slim = self.history.read(cx).is_slim();
+        let min_w = if is_slim {
+            f32::from(AppConfig::PANEL_SLIM_WIDTH_MIN)
+        } else {
+            f32::from(AppConfig::PANEL_DUAL_WIDTH_MIN)
+        };
+        let min_h = f32::from(AppConfig::PANEL_HEIGHT_MIN);
+        if cur_w < min_w || cur_h < min_h {
+            return;
+        }
+        let expected_w = if is_slim {
+            self.slim_width()
+        } else {
+            self.dual_width()
+        };
+        let expected_h = self.base_height();
+        if (cur_w - expected_w).abs() < 2.0 && (cur_h - expected_h).abs() < 2.0 {
+            return;
+        }
+        let rt = Rc::clone(&self.runtime);
+        self.resize_persist_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(240))
+                .await;
+            rt.save_panel_custom_geometry(is_slim, cur_w, cur_h);
+        }));
     }
 
     pub fn is_window_pinned(&self) -> bool {
@@ -639,7 +944,7 @@ impl AppWorkspaceView {
     }
 
     pub fn is_editing_inline_form(&self, cx: &App) -> bool {
-        !self.is_on_settings() && self.history.read(cx).is_editing_inline_form()
+        self.history.read(cx).is_editing_inline_form()
     }
 
     pub fn is_morphing_or_locked(&self) -> bool {
@@ -734,7 +1039,6 @@ impl AppWorkspaceView {
     fn has_active_animations(&self) -> bool {
         self.shell_morph.is_some()
             || self.theme_transition.is_some()
-            || self.page_transition.is_some()
             || self.capsule_hover_pop_start.is_some()
             || self.capsule_settle_bounce_start.is_some()
             || self.capsule_pulse_start.is_some()
@@ -772,10 +1076,7 @@ impl AppWorkspaceView {
             let current = ThemePalette::lerp(&tr.from, &tr.to, eased);
             self.rendered_palette = current.clone();
             self.history
-                .update(cx, |h, cx| h.set_animated_palette(current.clone(), cx));
-            if let Some(settings) = &self.settings {
-                settings.update(cx, |s, cx| s.set_animated_palette(current, cx));
-            }
+                .update(cx, |h, cx| h.set_animated_palette(current, cx));
             if raw_t >= 1.0 {
                 self.theme_transition = None;
             }
@@ -810,9 +1111,6 @@ impl AppWorkspaceView {
                         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
                             let _ = win_handle.update(cx, |_, _, cx| {
                                 let _ = this.update(cx, |ws, _| {
-                                    if ws.page == ActivePage::Settings {
-                                        ws.page = ActivePage::History;
-                                    }
                                     ws.stage = FloatingStage::MiniCapsuleIdle;
                                     ws.locked_shell_rect = None;
                                     ws.capsule_settle_bounce_start = Some(Instant::now());
@@ -915,16 +1213,6 @@ impl AppWorkspaceView {
             self.capsule_pulse_start = None;
         }
 
-        // 4. 220ms main-panel <-> settings transition.
-        if let Some(tr) = self.page_transition
-            && tr.raw_progress(now) >= 1.0
-        {
-            self.page_transition = None;
-            if !tr.to_settings && self.page == ActivePage::History {
-                self.settings = None;
-            }
-        }
-
         if self.has_active_animations() {
             self.schedule_animation_frame(window, cx);
         }
@@ -936,7 +1224,6 @@ impl AppWorkspaceView {
         visual_w: f32,
         visual_h: f32,
         preferred_origin: Option<(i32, i32)>,
-        record_settings_origin: bool,
         window: &Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -945,17 +1232,14 @@ impl AppWorkspaceView {
         let phys_w = (visual_w * scale).round() as i32;
         let phys_h = (visual_h * scale).round() as i32;
         let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-        self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+        self.mark_programmatic_resize(360);
+        self.pending_stage_transition = false;
+        self.window_geom_task = Some(cx.spawn(async move |_, cx| {
             sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
             let settled = resize_own_window_clamped(phys_w, phys_h, preferred_origin, phys_margin);
             if settled.is_none() {
                 let _ = win_handle.update(cx, |_, window, _| {
                     resize_visual_window(window, visual_w, visual_h);
-                });
-            }
-            if record_settings_origin {
-                let _ = this.update(cx, |ws, _| {
-                    ws.settings_settled_origin = settled;
                 });
             }
         }));
@@ -965,9 +1249,11 @@ impl AppWorkspaceView {
     /// `680px` dual-pane modes (`180ms`), interpolating exact local `(from_x, from_y)` coordinates
     /// so partial boundary clamping never produces a 1-frame jump.
     pub fn toggle_compact_animated(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.page != ActivePage::History || self.stage != FloatingStage::FullPanel {
+        if self.stage != FloatingStage::FullPanel {
             return;
         }
+        self.flush_custom_panel_size(window, cx);
+        self.mark_programmatic_resize(420);
         let target_slim = !self.history.read(cx).is_slim();
         let cfg = self.runtime.snapshot_config();
         let cur_h = self.current_visual_height(window);
@@ -977,6 +1263,8 @@ impl AppWorkspaceView {
 
         self.shell_morph = None;
         self.locked_shell_rect = None;
+        self.mark_programmatic_resize(360);
+        self.pending_stage_transition = false;
 
         let dual_w = self.dual_width();
         let slim_w = self.slim_width();
@@ -1078,7 +1366,7 @@ impl AppWorkspaceView {
                 self.history.update(cx, |h, cx| {
                     h.apply_slim_mode(true, window, cx);
                 });
-                self.schedule_clamped_resize(slim_w, cur_h, target_origin, false, window, cx);
+                self.schedule_clamped_resize(slim_w, cur_h, target_origin, window, cx);
                 return;
             }
 
@@ -1110,20 +1398,6 @@ impl AppWorkspaceView {
         }
     }
 
-    fn start_page_transition(&mut self, to_settings: bool, cx: &mut Context<'_, Self>) {
-        let duration_ms = if to_settings {
-            MotionSpec::SETTINGS_ENTER_MS
-        } else {
-            MotionSpec::SETTINGS_EXIT_MS
-        };
-        self.page_transition = Some(PageTransition {
-            to_settings,
-            started_at: Instant::now(),
-            duration_ms,
-        });
-        cx.notify();
-    }
-
     /// Triggers a `280ms` VSync-driven global `ThemePalette::lerp` cross-fade.
     fn sync_theme_transition(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let cfg = self.runtime.snapshot_config();
@@ -1147,248 +1421,14 @@ impl AppWorkspaceView {
     }
 
     fn current_visual_height(&self, window: &Window) -> f32 {
-        let raw_h = f32::from(window.viewport_size().height) - WINDOW_SHADOW_MARGIN * 2.0;
-        raw_h.max(self.base_height())
-    }
-
-    fn ensure_settings_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Entity<SettingsView> {
-        if let Some(existing) = &self.settings {
-            return existing.clone();
-        }
-        let weak_close = cx.weak_entity();
-        let settings_rt = Rc::clone(&self.runtime);
-        let created = cx.new(|cx| {
-            SettingsView::new(
-                settings_rt,
-                Rc::new(move |win, app| {
-                    let _ = weak_close.update(app, |ws, cx| ws.exit_settings(win, cx));
-                }),
-                window,
-                cx,
+        let raw_h = (f32::from(window.viewport_size().height) - WINDOW_SHADOW_MARGIN * 2.0).round();
+        if raw_h >= f32::from(AppConfig::PANEL_HEIGHT_MIN) {
+            raw_h.clamp(
+                f32::from(AppConfig::PANEL_HEIGHT_MIN),
+                f32::from(AppConfig::PANEL_HEIGHT_MAX),
             )
-        });
-        self.settings = Some(created.clone());
-        created
-    }
-
-    fn prepare_settings_for_capsule_expand(
-        &mut self,
-        target_tab: Option<SettingsTab>,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.was_slim_before_settings = self.history.read(cx).is_slim();
-        self.pre_settings_origin = None;
-        self.settings_settled_origin = None;
-        let rendered_palette = self.rendered_palette.clone();
-        let settings_view = self.ensure_settings_view(window, cx);
-        settings_view.update(cx, |s, cx| {
-            if let Some(tab) = target_tab {
-                s.select_tab(tab, cx);
-            } else {
-                s.refresh_active_tab_metrics();
-            }
-            s.set_animated_palette(rendered_palette, cx);
-        });
-        self.page = ActivePage::Settings;
-    }
-
-    pub fn open_settings(
-        &mut self,
-        target_tab: Option<SettingsTab>,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.page == ActivePage::Settings {
-            if let Some(tab) = target_tab
-                && let Some(settings_view) = &self.settings
-            {
-                settings_view.update(cx, |s, cx| s.select_tab(tab, cx));
-            }
-            return;
-        }
-        let slim_now = self.history.read(cx).is_slim();
-        self.was_slim_before_settings = slim_now;
-        self.is_focused = true;
-        self.stage = FloatingStage::FullPanel;
-        self.pending_stage_transition = false;
-        self.locked_shell_rect = None;
-        self.shell_morph = None;
-
-        let cur_h = self.current_visual_height(window);
-        let cur_visual_w = f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0;
-        let rendered_palette = self.rendered_palette.clone();
-        let settings_view = self.ensure_settings_view(window, cx);
-        settings_view.update(cx, |s, cx| {
-            if let Some(tab) = target_tab {
-                s.select_tab(tab, cx);
-            } else {
-                s.refresh_active_tab_metrics();
-            }
-            s.set_animated_palette(rendered_palette, cx);
-            s.focus_self(window, cx);
-        });
-
-        let dual_w = self.dual_width();
-        let slim_w = self.slim_width();
-        if slim_now || cur_visual_w < dual_w {
-            let origin = own_window_visual_origin();
-            self.pre_settings_origin = origin;
-            self.settings_settled_origin = None;
-            let scale = window.scale_factor().max(0.5);
-            let win_handle = window.window_handle();
-            let phys_w = (dual_w * scale).round() as i32;
-            let phys_h = (cur_h * scale).round() as i32;
-            let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-            let predicted = predict_clamped_visual_origin(phys_w, phys_h, origin, phys_margin);
-            let (from_x, from_y) = match (origin, predicted) {
-                (Some((px_x, px_y)), Some((sx, sy))) => {
-                    ((px_x - sx) as f32 / scale, (px_y - sy) as f32 / scale)
-                }
-                _ => (0.0, 0.0),
-            };
-
-            self.window_geom_task = Some(cx.spawn(async move |this, cx| {
-                let _ = win_handle.update(cx, |_, _, cx| {
-                    let _ = this.update(cx, |ws, _| {
-                        ws.locked_shell_rect = None;
-                        ws.page = ActivePage::Settings;
-                        ws.settings_settled_origin = predicted;
-                        ws.shell_morph = Some(ShellMorphAnim {
-                            from_x,
-                            from_y,
-                            from_w: slim_w,
-                            from_h: cur_h,
-                            from_r: LayoutSpec::WINDOW_RADIUS,
-                            to_x: 0.0,
-                            to_y: 0.0,
-                            to_w: dual_w,
-                            to_h: cur_h,
-                            to_r: LayoutSpec::WINDOW_RADIUS,
-                            inner_w: dual_w,
-                            inner_h: cur_h,
-                            fade_content: true,
-                            glide_window: None,
-                            completion: MorphCompletion::None,
-                            started_at: Instant::now(),
-                            duration_ms: MotionSpec::DRAWER_EXPAND_MS,
-                        });
-                    });
-                });
-
-                sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
-                let placed = if let Some((sx, sy)) = predicted {
-                    apply_own_window_visual_bounds(sx, sy, phys_w, phys_h, None)
-                } else {
-                    resize_own_window_clamped(phys_w, phys_h, origin, phys_margin).is_some()
-                };
-                if !placed {
-                    let _ = win_handle.update(cx, |_, window, _| {
-                        resize_visual_window(window, dual_w, cur_h);
-                    });
-                }
-
-                let _ = win_handle.update(cx, |_, window, cx| {
-                    let _ = this.update(cx, |ws, cx| {
-                        ws.schedule_animation_frame(window, cx);
-                        cx.notify();
-                    });
-                    window.refresh();
-                });
-            }));
         } else {
-            self.pre_settings_origin = None;
-            self.settings_settled_origin = None;
-            sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
-            self.page = ActivePage::Settings;
-            self.start_page_transition(true, cx);
-            cx.notify();
-        }
-    }
-
-    pub fn exit_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.page == ActivePage::History {
-            return;
-        }
-        self.page = ActivePage::History;
-        self.is_focused = true;
-        self.stage = FloatingStage::FullPanel;
-
-        let cur_h = self.current_visual_height(window);
-        let slim_restore = self.history.read(cx).is_slim();
-        let need_refresh = self.history_snapshot_dirty;
-        self.history_snapshot_dirty = false;
-        let palette = self.rendered_palette.clone();
-        self.history.update(cx, |h, cx| {
-            h.set_animated_palette(palette, cx);
-            if need_refresh {
-                h.refresh_items(cx);
-            }
-            h.focus_search(window, cx);
-        });
-
-        if self.was_slim_before_settings || slim_restore {
-            let dual_w = self.dual_width();
-            let slim_w = self.slim_width();
-            let scale = window.scale_factor().max(0.5);
-            let phys_dual_w = (dual_w * scale).round() as i32;
-            let phys_slim_w = (slim_w * scale).round() as i32;
-            let phys_h = (cur_h * scale).round() as i32;
-            let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-            let work_area = own_window_monitor_work_area();
-            let (target_origin, to_x, to_y) = if let Some(cur_origin) = own_window_visual_origin() {
-                let (tx, ty, lx, ly) = compute_slim_collapse_target(
-                    cur_origin,
-                    self.settings_settled_origin,
-                    self.pre_settings_origin,
-                    work_area,
-                    (phys_dual_w, phys_slim_w, phys_h, phys_margin),
-                    scale,
-                );
-                (Some((tx, ty)), lx, ly)
-            } else {
-                (None, 0.0, 0.0)
-            };
-            self.was_slim_before_settings = false;
-            self.pre_settings_origin = None;
-            self.settings_settled_origin = None;
-
-            self.shell_morph = Some(ShellMorphAnim {
-                from_x: 0.0,
-                from_y: 0.0,
-                from_w: dual_w,
-                from_h: cur_h,
-                from_r: LayoutSpec::WINDOW_RADIUS,
-                to_x,
-                to_y,
-                to_w: slim_w,
-                to_h: cur_h,
-                to_r: LayoutSpec::WINDOW_RADIUS,
-                inner_w: slim_w,
-                inner_h: cur_h,
-                fade_content: false,
-                glide_window: None,
-                completion: MorphCompletion::ShrinkToSlimPanel {
-                    target_origin,
-                    target_height: cur_h,
-                    apply_slim: false,
-                },
-                started_at: Instant::now(),
-                duration_ms: MotionSpec::DRAWER_COLLAPSE_MS,
-            });
-            self.schedule_animation_frame(window, cx);
-            cx.notify();
-        } else {
-            self.was_slim_before_settings = false;
-            self.pre_settings_origin = None;
-            self.settings_settled_origin = None;
-            sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
-            self.start_page_transition(false, cx);
-            cx.notify();
+            self.base_height()
         }
     }
 
@@ -1402,19 +1442,24 @@ impl AppWorkspaceView {
         if self.shell_morph.is_some_and(|m| m.is_closing_to_idle()) {
             return;
         }
+        self.flush_custom_panel_size(window, cx);
+        self.mark_programmatic_resize(480);
         self.is_focused = false;
         self.hover_entered_at = None;
         self.hover_left_at = None;
         self.suppress_hover_until_leave = self.is_pointer_over;
         self.capsule_hover_pop_start = None;
+        self.mark_programmatic_resize(360);
         self.pending_stage_transition = false;
         self.locked_shell_rect = None;
-        self.page_transition = None;
+        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+            sm.mark_hidden();
+        }
 
         let now = Instant::now();
         let scale = window.scale_factor().max(0.5);
         let cur_h = self.current_visual_height(window);
-        let cur_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
+        let cur_w = if !self.history.read(cx).is_slim() {
             self.dual_width()
         } else {
             self.slim_width()
@@ -1487,14 +1532,10 @@ impl AppWorkspaceView {
             && self.shell_morph.is_none()
             && self.capsule_hover_pop_start.is_none()
             && self.capsule_pulse_start.is_none()
-            && self.page_transition.is_none()
     }
 
     /// Drops transient preview caches and lazy views held while resting in capsule/tray standby.
     pub fn reclaim_idle_caches(&mut self, cx: &mut Context<'_, Self>) -> Option<Arc<Image>> {
-        if self.page == ActivePage::History {
-            self.settings = None;
-        }
         self.history.update(cx, |h, _| h.reclaim_idle_caches())
     }
 
@@ -1526,8 +1567,7 @@ impl AppWorkspaceView {
         {
             self.suppress_hover_until_leave = false;
             let (cx_loc, cy_loc, cw, ch, cr, _, _) = m.sample(now);
-            let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim()
-            {
+            let target_w = if !self.history.read(cx).is_slim() {
                 self.dual_width()
             } else {
                 self.slim_width()
@@ -1560,20 +1600,69 @@ impl AppWorkspaceView {
             return;
         }
 
+        // If the closing morph just finished and is waiting for the ShrinkToCapsuleIdle microtask,
+        // cancel that pending shrink immediately so a hotkey press right at the handoff never gets
+        // shrunk back into the mini-capsule.
+        if allow_expand && self.stage == FloatingStage::FullPanel && self.locked_shell_rect.is_some()
+        {
+            self.window_geom_task = None;
+            self.mark_programmatic_resize(360);
+        self.pending_stage_transition = false;
+            self.suppress_hover_until_leave = false;
+            let (cx_loc, cy_loc, cw, ch) = self.locked_shell_rect.take().unwrap_or((
+                0.0,
+                0.0,
+                CAPSULE_IDLE_WIDTH,
+                CAPSULE_IDLE_HEIGHT,
+            ));
+            let target_w = if !self.history.read(cx).is_slim() {
+                self.dual_width()
+            } else {
+                self.slim_width()
+            };
+            let target_h = self.base_height();
+            if from_hover {
+                self.hover_expanded_panel = true;
+            }
+            self.shell_morph = Some(ShellMorphAnim {
+                from_x: cx_loc,
+                from_y: cy_loc,
+                from_w: cw,
+                from_h: ch,
+                from_r: CAPSULE_IDLE_RADIUS,
+                to_x: 0.0,
+                to_y: 0.0,
+                to_w: target_w,
+                to_h: target_h,
+                to_r: LayoutSpec::WINDOW_RADIUS,
+                inner_w: target_w,
+                inner_h: target_h,
+                fade_content: true,
+                glide_window: None,
+                completion: MorphCompletion::None,
+                started_at: now,
+                duration_ms: MotionSpec::FULL_EXPAND_MS,
+            });
+            self.schedule_animation_frame(window, cx);
+            cx.notify();
+            return;
+        }
+
         let was_standby = self.stage != FloatingStage::FullPanel;
-        if !was_standby || !allow_expand || self.pending_stage_transition {
+        if !was_standby || !allow_expand || (self.pending_stage_transition && from_hover) {
             cx.notify();
             return;
         }
 
         self.shell_morph = None;
+        self.mark_programmatic_resize(480);
         self.pending_stage_transition = true;
         self.hover_expanded_panel = from_hover;
 
         let (start_w, start_h, start_r) =
             (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_RADIUS);
 
-        let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
+        let target_w = if !self.history.read(cx).is_slim() {
             self.dual_width()
         } else {
             self.slim_width()
@@ -1630,7 +1719,7 @@ impl AppWorkspaceView {
                     ws.pending_stage_transition = false;
                     ws.locked_shell_rect = None;
                     ws.stage = FloatingStage::FullPanel;
-                    if ws.page == ActivePage::History && ws.history_snapshot_dirty {
+                    if ws.history_snapshot_dirty {
                         ws.history_snapshot_dirty = false;
                         ws.history.update(cx, |h, cx| h.refresh_items(cx));
                     }
@@ -1670,25 +1759,32 @@ impl AppWorkspaceView {
             }
 
             // Step 3: Activate focus (when non-hover) and kick off VSync animation frames.
+            let skip_gpui_activate = {
+                #[cfg(target_os = "windows")]
+                {
+                    should_skip_gpui_activate_for_alt_hold(&cfg)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    false
+                }
+            };
             let _ = win_handle.update(cx, |_, window, cx| {
-                if !from_hover {
+                if !from_hover && !skip_gpui_activate {
                     window.activate_window();
                 }
                 let _ = this.update(cx, |ws, cx| {
                     if !from_hover {
-                        if ws.page == ActivePage::Settings {
-                            if let Some(settings) = &ws.settings {
-                                settings.update(cx, |s, cx| s.focus_self(window, cx));
-                            }
-                        } else {
-                            ws.history.update(cx, |h, cx| h.focus_search(window, cx));
-                        }
+                        ws.history.update(cx, |h, cx| h.focus_search(window, cx));
                     }
                     ws.schedule_animation_frame(window, cx);
                     cx.notify();
                 });
                 window.refresh();
             });
+            if !from_hover && skip_gpui_activate {
+                bring_own_window_to_front(cfg.blur_behavior != WindowBlurBehavior::AutoHide);
+            }
         }));
     }
 
@@ -1758,7 +1854,6 @@ impl AppWorkspaceView {
                 if self.hover_expanded_panel
                     && !self.window_pinned
                     && !self.is_focused
-                    && !self.is_on_settings()
                     && !editing
                     && !already_closing
                     && !self.is_pointer_over
@@ -1788,25 +1883,19 @@ impl AppWorkspaceView {
             if next_scale_pct != self.active_ui_scale_percent {
                 self.active_ui_scale_percent = next_scale_pct;
                 if self.stage == FloatingStage::FullPanel {
-                    let target_w =
-                        if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
-                            self.dual_width()
-                        } else {
-                            self.slim_width()
-                        };
+                    let target_w = if !self.history.read(cx).is_slim() {
+                        self.dual_width()
+                    } else {
+                        self.slim_width()
+                    };
                     let target_h = self.base_height();
-                    self.schedule_clamped_resize(target_w, target_h, None, false, window, cx);
+                    self.schedule_clamped_resize(target_w, target_h, None, window, cx);
                 }
             }
             self.history.update(cx, |view, cx| {
                 view.refresh_locale_placeholders(window, cx);
                 view.refresh_items(cx);
             });
-            if let Some(settings) = &self.settings {
-                settings.update(cx, |view, cx| {
-                    view.refresh_locale_placeholders(window, cx);
-                });
-            }
         }
 
         if history_changed {
@@ -1814,14 +1903,6 @@ impl AppWorkspaceView {
                 self.history_snapshot_dirty = true;
                 self.capsule_pulse_start = Some(Instant::now());
                 self.schedule_animation_frame(window, cx);
-            } else if self.page == ActivePage::Settings {
-                self.history_snapshot_dirty = true;
-                if let Some(settings) = &self.settings {
-                    settings.update(cx, |view, cx| {
-                        view.refresh_active_tab_metrics();
-                        cx.notify();
-                    });
-                }
             } else {
                 self.history_snapshot_dirty = false;
                 self.history.update(cx, |view, cx| {
@@ -1830,13 +1911,6 @@ impl AppWorkspaceView {
             }
         } else if update_changed {
             self.history.update(cx, |_, cx| cx.notify());
-            if let Some(settings) = &self.settings {
-                settings.update(cx, |_, cx| cx.notify());
-            }
-        } else if self.page == ActivePage::Settings
-            && let Some(settings) = &self.settings
-        {
-            settings.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
     }
@@ -1854,6 +1928,7 @@ impl Render for AppWorkspaceView {
         }
 
         self.schedule_animation_frame(window, cx);
+        self.maybe_schedule_custom_panel_size_persist(window, cx);
 
         let palette = self.rendered_palette.clone();
         let is_capsule_mode = self.stage == FloatingStage::MiniCapsuleIdle;
@@ -1927,14 +2002,8 @@ impl Render for AppWorkspaceView {
                 )
             }
             FloatingStage::FullPanel => {
-                let base_content = match self.page {
-                    ActivePage::History => self.history.clone().into_any_element(),
-                    ActivePage::Settings => self.settings.clone().map_or_else(
-                        || self.history.clone().into_any_element(),
-                        |s| s.into_any_element(),
-                    ),
-                };
-                let content_with_morph = if let Some((m, _)) = morph_sample {
+                let base_content = self.history.clone().into_any_element();
+                if let Some((m, _)) = morph_sample {
                     div()
                         .w(px(m.inner_w))
                         .h(px(m.inner_h))
@@ -1944,23 +2013,6 @@ impl Render for AppWorkspaceView {
                         .into_any_element()
                 } else {
                     base_content
-                };
-                if let Some(tr) = self.page_transition {
-                    let p = tr.eased_progress(now);
-                    let offset_x = if tr.to_settings {
-                        lerp_f32(MotionSpec::SETTINGS_ENTER_SLIDE_X, 0.0, p)
-                    } else {
-                        lerp_f32(MotionSpec::SETTINGS_EXIT_SLIDE_X, 0.0, p)
-                    };
-                    div()
-                        .relative()
-                        .left(px(offset_x))
-                        .size_full()
-                        .opacity(p)
-                        .child(content_with_morph)
-                        .into_any_element()
-                } else {
-                    content_with_morph
                 }
             }
         };
@@ -2218,13 +2270,168 @@ fn resize_handle(
         .into_any_element()
 }
 
+type SettingsCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Independent borderless `680x420` Settings Center host window so opening/closing Settings
+/// from Slim (`328x420`) or right-edge docked mode NEVER resizes or flashes the main panel.
+struct SettingsHostView {
+    runtime: Rc<AppRuntime>,
+    settings: Entity<SettingsView>,
+    palette: ThemePalette,
+    active_ui_scale_percent: u16,
+    #[cfg(target_os = "windows")]
+    native_hwnd: isize,
+    drag_press_pos: Option<Point<Pixels>>,
+}
+
+impl SettingsHostView {
+    fn new(
+        runtime: Rc<AppRuntime>,
+        on_close: SettingsCloseCallback,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let cfg = runtime.snapshot_config();
+        let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
+        sync_component_theme(&palette, Some(window), cx);
+        let rt_inner = Rc::clone(&runtime);
+        let settings = cx.new(|cx| SettingsView::new(rt_inner, on_close, window, cx));
+        Self {
+            runtime,
+            settings,
+            palette,
+            active_ui_scale_percent: cfg.normalized_ui_scale_percent(),
+            #[cfg(target_os = "windows")]
+            native_hwnd: 0,
+            drag_press_pos: None,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_native_hwnd(&mut self, raw_hwnd: isize) {
+        self.native_hwnd = raw_hwnd;
+    }
+
+    fn focus_settings(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.settings
+            .update(cx, |s, cx| s.focus_self(window, cx));
+    }
+
+    fn sync_updates(
+        &mut self,
+        config_changed: bool,
+        update_changed: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if config_changed {
+            let cfg = self.runtime.snapshot_config();
+            let next_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
+            sync_component_theme(&next_palette, Some(window), cx);
+            self.palette = next_palette.clone();
+            self.settings.update(cx, |s, cx| {
+                s.set_animated_palette(next_palette, cx);
+                s.refresh_locale_placeholders(window, cx);
+            });
+            let next_scale = cfg.normalized_ui_scale_percent();
+            if next_scale != self.active_ui_scale_percent {
+                self.active_ui_scale_percent = next_scale;
+                resize_visual_window(window, cfg.scaled_dual_width(), cfg.scaled_window_height());
+            }
+            cx.notify();
+        } else if update_changed {
+            self.settings.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+}
+
+impl Render for SettingsHostView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let palette = self.palette.clone();
+        div()
+            .id("clipboardx-settings-window-host")
+            .size_full()
+            .p(px(WINDOW_SHADOW_MARGIN))
+            .bg(gpui_kit::transparent_black())
+            .child(
+                div()
+                    .id("clipboardx-settings-window-shell")
+                    .size_full()
+                    .font_family(crate::theme::ui_font_family())
+                    .rounded(px(LayoutSpec::WINDOW_RADIUS))
+                    .bg(palette.bg_window)
+                    .shadow(palette.window_shadows())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            this.drag_press_pos = Some(ev.position);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.drag_press_pos = None;
+                            return;
+                        }
+                        let Some(start) = this.drag_press_pos else {
+                            return;
+                        };
+                        let dx = f32::from(ev.position.x - start.x);
+                        let dy = f32::from(ev.position.y - start.y);
+                        if dx * dx + dy * dy < 9.0 {
+                            return;
+                        }
+                        this.drag_press_pos = None;
+                        #[cfg(target_os = "windows")]
+                        {
+                            let _ = window;
+                            begin_pin_sticker_drag(this.native_hwnd);
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            window.start_window_move();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _, _| {
+                            this.drag_press_pos = None;
+                        }),
+                    )
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(LayoutSpec::WINDOW_RADIUS))
+                            .overflow_hidden()
+                            .child(self.settings.clone()),
+                    ),
+            )
+    }
+}
+
+struct SettingsWindowState {
+    handle: AnyWindowHandle,
+    host: Entity<SettingsHostView>,
+    native_hwnd: isize,
+    restore_main_panel_on_close: bool,
+}
+
+struct TrayMenuState {
+    handle: AnyWindowHandle,
+    opened_at: Instant,
+    #[cfg(target_os = "windows")]
+    saw_foreground: bool,
+    armed_outside_click: bool,
+}
+
 /// Coordinates the single resident borderless floating window, custom shadow passthrough,
 /// docked oval capsule hover/expand lifecycle, non-activating
 /// reusable smart hover preview popup, custom GPUI tray context menu, dual-mode hotkeys, and live UI sync.
 pub struct ShellController {
     runtime: Rc<AppRuntime>,
     active_window: Option<(AnyWindowHandle, Entity<AppWorkspaceView>)>,
-    tray_menu_window: Option<(AnyWindowHandle, Instant)>,
+    settings_window: Option<SettingsWindowState>,
+    tray_menu_window: Option<TrayMenuState>,
     hover_preview_window: Option<(AnyWindowHandle, Entity<HoverPreviewPopupView>)>,
     hover_preview_visible: bool,
     hover_preview_active_target: Option<HoverPreviewTarget>,
@@ -2237,7 +2444,7 @@ pub struct ShellController {
     action_tx: mpsc::Sender<ShellAction>,
     tray_menu_rx: mpsc::Receiver<TrayAction>,
     tray_menu_tx: mpsc::Sender<TrayAction>,
-    pin_stickers: Vec<(u64, AnyWindowHandle, Entity<PinStickerView>)>,
+    pin_stickers: Vec<(u64, AnyWindowHandle, Entity<PinStickerView>, isize)>,
     pin_sticker_seq: u64,
     pin_close_rx: mpsc::Receiver<u64>,
     pin_close_tx: mpsc::Sender<u64>,
@@ -2263,6 +2470,7 @@ impl ShellController {
         let controller = Rc::new(RefCell::new(Self {
             runtime,
             active_window: None,
+            settings_window: None,
             tray_menu_window: None,
             hover_preview_window: None,
             hover_preview_visible: false,
@@ -2318,12 +2526,19 @@ impl ShellController {
             let blur_mode = controller.borrow().runtime.snapshot_config().blur_behavior;
             if blur_mode == WindowBlurBehavior::DockRightCapsule {
                 controller.borrow_mut().show_panel(cx);
-                controller.borrow_mut().last_window_focused = false;
-                controller.borrow_mut().awaiting_initial_focus = false;
-                controller.borrow_mut().panel_opened_at = None;
-                controller.borrow_mut().suppress_focus_expand_until =
-                    Some(Instant::now() + Duration::from_millis(800));
-                controller.borrow_mut().enter_standby_for_config(cx);
+                let standby_ctrl = Rc::clone(&controller);
+                cx.spawn(async move |cx| {
+                    cx.update(|cx| {
+                        let mut ctrl = standby_ctrl.borrow_mut();
+                        ctrl.last_window_focused = false;
+                        ctrl.awaiting_initial_focus = false;
+                        ctrl.panel_opened_at = None;
+                        ctrl.suppress_focus_expand_until =
+                            Some(Instant::now() + Duration::from_millis(800));
+                        ctrl.enter_standby_for_config(cx);
+                    });
+                })
+                .detach();
             }
         } else {
             controller.borrow_mut().show_panel(cx);
@@ -2345,6 +2560,7 @@ impl ShellController {
 
     fn is_quiet_standby(&self, cx: &App) -> bool {
         if self.tray_menu_window.is_some()
+            || self.settings_window.is_some()
             || self.hover_preview_visible
             || self.hover_preview_pending.is_some()
             || is_blind_dragging()
@@ -2369,7 +2585,8 @@ impl ShellController {
     fn recommended_poll_interval(&self, cx: &App) -> Duration {
         if self.is_quiet_standby(cx) {
             Duration::from_millis(60)
-        } else if self.hover_preview_pending.is_some()
+        } else if self.tray_menu_window.is_some()
+            || self.hover_preview_pending.is_some()
             || self.hover_preview_leave_at.is_some()
             || is_blind_dragging()
         {
@@ -2380,8 +2597,8 @@ impl ShellController {
     }
 
     fn close_tray_menu(&mut self, cx: &mut App) {
-        if let Some((handle, _)) = self.tray_menu_window.take() {
-            let _ = handle.update(cx, |_, window, _| {
+        if let Some(state) = self.tray_menu_window.take() {
+            let _ = state.handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
         }
@@ -2391,6 +2608,13 @@ impl ShellController {
     fn is_pointer_over_hover_preview(&self, cx: &App) -> bool {
         if !self.hover_preview_visible {
             return false;
+        }
+        if self
+            .hover_preview_window
+            .as_ref()
+            .is_some_and(|(_, view)| view.read(cx).is_interacting())
+        {
+            return true;
         }
         if let Some(over) = is_cursor_over_hover_preview() {
             return over;
@@ -2537,7 +2761,7 @@ impl ShellController {
     }
 
     fn show_hover_preview_now(&mut self, req: HoverPreviewRequest, cx: &mut App) {
-        if self.tray_menu_window.is_some() {
+        if self.tray_menu_window.is_some() || self.settings_window.is_some() {
             return;
         }
         let Some((main_handle, ws_entity)) = self.active_window.as_ref().cloned() else {
@@ -2555,7 +2779,6 @@ impl ShellController {
                 main_bounds_opt = Some(win.bounds());
                 ws_entity.update(cx, |ws, cx| {
                     if ws.is_morphing_or_locked()
-                        || ws.is_on_settings()
                         || ws.stage != FloatingStage::FullPanel
                         || !ws.history.read(cx).is_slim()
                     {
@@ -2577,7 +2800,8 @@ impl ShellController {
             return;
         };
 
-        let geom = compute_spec_geometry(&content);
+        let custom_hover_h = self.runtime.snapshot_config().effective_hover_preview_height();
+        let geom = compute_spec_geometry_with_custom_height(&content, custom_hover_h);
         let row_center_y = if let Some((_, main_t, _, main_b)) = own_window_visual_rect() {
             let computed = main_t + (req.row_visual_center_y * scale).round() as i32;
             computed.clamp(main_t + 20, (main_b - 20).max(main_t + 20))
@@ -2646,51 +2870,73 @@ impl ShellController {
             reset_hover_preview_popup_hwnd();
         }
 
-        let (bounds, initial_on_left) =
-            if let Some((main_l, main_t, main_r, main_b)) = own_window_visual_rect() {
-                let inv_scale = 1.0 / scale.max(0.5);
-                let fits_left = main_l as f32 * inv_scale - HOVER_CARD_GAP - geom.card_w >= 4.0;
-                let (vis_x, on_left) = if fits_left {
-                    (
-                        main_l as f32 * inv_scale - HOVER_CARD_GAP - HOVER_POPUP_CANVAS_WIDTH,
-                        true,
-                    )
-                } else {
-                    (main_r as f32 * inv_scale + HOVER_CARD_GAP, false)
-                };
-                let anchor_y = row_center_y.clamp(main_t, main_b) as f32 * inv_scale;
-                let vis_y = (anchor_y - HOVER_POPUP_CANVAS_HEIGHT * 0.5).max(4.0);
+        #[cfg(target_os = "windows")]
+        let (bounds, display_id, initial_on_left) =
+            if let Some(main_rect) = own_window_visual_rect() {
+                let work_area = own_window_monitor_work_area()
+                    .or_else(primary_monitor_work_area)
+                    .unwrap_or((0, 0, 1920, 1080));
+                let displays: Vec<(DisplayId, Bounds<gpui_kit::Pixels>)> = cx
+                    .displays()
+                    .into_iter()
+                    .map(|d| (d.id(), d.visible_bounds()))
+                    .collect();
+                let matched_display = match_display_for_physical_work_area(&displays, work_area)
+                    .map(|(id, _)| id);
+                let (vis_x, vis_y, on_left) =
+                    compute_hover_preview_physical_placement(main_rect, work_area, placement);
                 (
-                    WindowBounds::Windowed(Bounds::new(
-                        point(
-                            px(vis_x - WINDOW_SHADOW_MARGIN),
-                            px(vis_y - WINDOW_SHADOW_MARGIN),
-                        ),
-                        size(px(total_w), px(total_h)),
-                    )),
+                    build_window_bounds_from_physical_visual(
+                        vis_x,
+                        vis_y,
+                        placement.phys_canvas_w,
+                        placement.phys_canvas_h,
+                        WINDOW_SHADOW_MARGIN,
+                        scale,
+                    ),
+                    matched_display,
                     on_left,
                 )
-            } else if let Some(mb) = main_bounds_opt {
-                let (b, on_left) = compute_logical_popup_bounds(
-                    mb,
-                    req.row_visual_center_y,
-                    geom.card_w,
-                    total_w,
-                    total_h,
-                );
-                (WindowBounds::Windowed(b), on_left)
             } else {
                 (
                     WindowBounds::centered(size(px(total_w), px(total_h)), cx),
+                    None,
                     true,
                 )
             };
 
+        #[cfg(not(target_os = "windows"))]
+        let (bounds, display_id, initial_on_left) = if let Some(mb) = main_bounds_opt {
+            let (b, on_left) = compute_logical_popup_bounds(
+                mb,
+                req.row_visual_center_y,
+                geom.card_w,
+                total_w,
+                total_h,
+            );
+            (WindowBounds::Windowed(b), None, on_left)
+        } else {
+            (
+                WindowBounds::centered(size(px(total_w), px(total_h)), cx),
+                None,
+                true,
+            )
+        };
+
+        #[cfg(target_os = "windows")]
+        let (show_immediately, before_hwnds) = {
+            reset_hover_preview_popup_hwnd();
+            (false, snapshot_own_process_hwnds())
+        };
+        #[cfg(not(target_os = "windows"))]
+        let show_immediately = true;
+
         let options = WindowOptions {
             window_bounds: Some(bounds),
+            display_id,
             titlebar: None,
             focus: false,
-            show: true,
+            show: show_immediately,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -2708,6 +2954,10 @@ impl ShellController {
             opened_on_left: initial_on_left,
         };
         let opened = cx.open_window(options, |window, cx| {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = bind_newly_created_hover_preview_hwnd(&before_hwnds);
+            }
             let view = cx.new(|cx| HoverPreviewPopupView::new(runtime, initial_spec, window, cx));
             built_view = Some(view.clone());
             cx.new(|cx| {
@@ -2716,16 +2966,27 @@ impl ShellController {
         });
 
         if let (Ok(handle), Some(view)) = (opened, built_view) {
+            let any_handle: AnyWindowHandle = handle.into();
             #[cfg(target_os = "windows")]
             {
-                let on_left = position_hover_preview_popup(placement);
-                if on_left != initial_on_left {
-                    let _ = handle.update(cx, |_, _, cx| {
-                        view.update(cx, |v, cx| v.set_opened_on_left(on_left, cx));
+                let reveal_handle = any_handle;
+                let reveal_view = view.clone();
+                cx.spawn(async move |cx| {
+                    let alive = reveal_handle.update(cx, |_, _, _| {}).is_ok();
+                    if !alive {
+                        return;
+                    }
+                    let on_left = position_hover_preview_popup(placement);
+                    let _ = reveal_handle.update(cx, |_, window, cx| {
+                        if on_left != initial_on_left {
+                            reveal_view.update(cx, |v, cx| v.set_opened_on_left(on_left, cx));
+                        }
+                        window.refresh();
                     });
-                }
+                })
+                .detach();
             }
-            self.hover_preview_window = Some((handle.into(), view));
+            self.hover_preview_window = Some((any_handle, view));
             self.hover_preview_visible = true;
             self.hover_preview_active_target = Some(req.target);
             self.hover_preview_last_req = Some(req);
@@ -2738,15 +2999,65 @@ impl ShellController {
         self.close_tray_menu(cx);
 
         let pad = WINDOW_SHADOW_MARGIN * 2.0;
-        let bounds = WindowBounds::centered(
-            size(px(TRAY_MENU_WIDTH + pad), px(TRAY_MENU_HEIGHT + pad)),
-            cx,
+
+        #[cfg(target_os = "windows")]
+        let (bounds, display_id, expected_scale) = {
+            let work = monitor_work_area_for_point(anchor_x, anchor_y)
+                .or_else(primary_monitor_work_area);
+            let displays: Vec<(DisplayId, Bounds<gpui_kit::Pixels>)> = cx
+                .displays()
+                .into_iter()
+                .map(|d| (d.id(), d.visible_bounds()))
+                .collect();
+            let (disp_id, scale) = work
+                .and_then(|w| match_display_for_physical_work_area(&displays, w))
+                .map(|(id, s)| (Some(id), s))
+                .unwrap_or((None, 1.0));
+            let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
+            let phys_h = (TRAY_MENU_HEIGHT * scale).round() as i32;
+            let wb = if let Some(w) = work {
+                let (vis_x, vis_y) =
+                    compute_tray_menu_physical_origin(anchor_x, anchor_y, phys_w, phys_h, w);
+                build_window_bounds_from_physical_visual(
+                    vis_x,
+                    vis_y,
+                    phys_w,
+                    phys_h,
+                    WINDOW_SHADOW_MARGIN,
+                    scale,
+                )
+            } else {
+                WindowBounds::centered(
+                    size(px(TRAY_MENU_WIDTH + pad), px(TRAY_MENU_HEIGHT + pad)),
+                    cx,
+                )
+            };
+            (wb, disp_id, scale)
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let (bounds, display_id) = (
+            WindowBounds::centered(
+                size(px(TRAY_MENU_WIDTH + pad), px(TRAY_MENU_HEIGHT + pad)),
+                cx,
+            ),
+            None,
         );
+
+        #[cfg(target_os = "windows")]
+        let (show_immediately, before_hwnds) = {
+            reset_transient_popup_hwnd();
+            (false, snapshot_own_process_hwnds())
+        };
+        #[cfg(not(target_os = "windows"))]
+        let show_immediately = true;
+
         let options = WindowOptions {
             window_bounds: Some(bounds),
+            display_id,
             titlebar: None,
-            focus: true,
-            show: true,
+            focus: show_immediately,
+            show: show_immediately,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -2759,14 +3070,13 @@ impl ShellController {
         let tx = self.tray_menu_tx.clone();
         let wake_tray = Rc::clone(&self.wake_drain);
         let opened = cx.open_window(options, |window, cx| {
-            let scale = window.scale_factor();
-            let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
-            let phys_h = (TRAY_MENU_HEIGHT * scale).round() as i32;
-            let phys_margin = (WINDOW_SHADOW_MARGIN * scale).round() as i32;
-            cx.spawn(async move |_| {
-                configure_transient_popup_window(anchor_x, anchor_y, phys_w, phys_h, phys_margin);
-            })
-            .detach();
+            #[cfg(target_os = "windows")]
+            {
+                let scale = expected_scale.max(0.5);
+                let phys_margin = (WINDOW_SHADOW_MARGIN * scale).round() as i32;
+                let phys_radius = (12.0 * scale).round() as i32;
+                let _ = bind_newly_created_tray_popup_hwnd(&before_hwnds, phys_margin, phys_radius);
+            }
 
             let view = cx.new(|cx| {
                 TrayMenuView::new(
@@ -2786,7 +3096,44 @@ impl ShellController {
 
         match opened {
             Ok(handle) => {
-                self.tray_menu_window = Some((handle.into(), Instant::now()));
+                let any_handle: AnyWindowHandle = handle.into();
+                #[cfg(target_os = "windows")]
+                {
+                    let reveal_handle = any_handle;
+                    cx.spawn(async move |cx| {
+                        let mut scale = expected_scale.max(0.5);
+                        let alive = reveal_handle
+                            .update(cx, |_, window, _| {
+                                scale = window.scale_factor().max(0.5);
+                            })
+                            .is_ok();
+                        if !alive {
+                            return;
+                        }
+                        let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
+                        let phys_h = (TRAY_MENU_HEIGHT * scale).round() as i32;
+                        let phys_margin = (WINDOW_SHADOW_MARGIN * scale).round() as i32;
+                        configure_transient_popup_window(
+                            anchor_x,
+                            anchor_y,
+                            phys_w,
+                            phys_h,
+                            phys_margin,
+                        );
+                        let _ = reveal_handle.update(cx, |_, window, _| {
+                            window.refresh();
+                            window.activate_window();
+                        });
+                    })
+                    .detach();
+                }
+                self.tray_menu_window = Some(TrayMenuState {
+                    handle: any_handle,
+                    opened_at: Instant::now(),
+                    #[cfg(target_os = "windows")]
+                    saw_foreground: false,
+                    armed_outside_click: !is_any_mouse_button_down(),
+                });
             }
             Err(err) => {
                 tracing::warn!(error = %err, "failed to open custom tray context menu");
@@ -2822,26 +3169,94 @@ impl ShellController {
         };
 
         let (base_w, base_h) = compute_pin_base_size(&item, &prepared, image_dims);
+        #[cfg(not(target_os = "windows"))]
         let (total_w, total_h) = pin_window_total_size(base_w, base_h);
 
         let sticker_id = self.pin_sticker_seq;
         self.pin_sticker_seq = self.pin_sticker_seq.wrapping_add(1);
         let (dx, dy) = next_cascade_offset(sticker_id);
 
-        let base_bounds = WindowBounds::centered(size(total_w, total_h), cx);
-        let cascaded_bounds = match base_bounds {
-            WindowBounds::Windowed(b) => WindowBounds::Windowed(Bounds::new(
-                point(b.origin.x + px(dx), b.origin.y + px(dy)),
-                b.size,
-            )),
-            other => other,
+        #[cfg(target_os = "windows")]
+        let (cascaded_bounds, display_id, target_phys_outer) = {
+            let work = cursor_monitor_work_area()
+                .or_else(own_window_monitor_work_area)
+                .or_else(primary_monitor_work_area);
+            let displays: Vec<(DisplayId, Bounds<gpui_kit::Pixels>)> = cx
+                .displays()
+                .into_iter()
+                .map(|d| (d.id(), d.visible_bounds()))
+                .collect();
+            let (disp_id, scale) = work
+                .and_then(|w| match_display_for_physical_work_area(&displays, w))
+                .map(|(id, s)| (Some(id), s))
+                .unwrap_or((None, 1.0));
+            let phys_w = (base_w * scale).round() as i32;
+            let phys_h = (base_h * scale).round() as i32;
+            let shadow_pad = (WINDOW_SHADOW_MARGIN * scale).round() as i32;
+            let phys_dx = (dx * scale).round() as i32;
+            let phys_dy = (dy * scale).round() as i32;
+            if let Some((wl, wt, wr, wb)) = work {
+                let min_x = wl + 12;
+                let max_x = (wr - phys_w - 12).max(min_x);
+                let min_y = wt + 12;
+                let max_y = (wb - phys_h - 12).max(min_y);
+                let vis_x = (wl + (wr - wl - phys_w) / 2 + phys_dx).clamp(min_x, max_x);
+                let vis_y = (wt + (wb - wt - phys_h) / 2 + phys_dy).clamp(min_y, max_y);
+                let outer_x = vis_x - shadow_pad;
+                let outer_y = vis_y - shadow_pad;
+                let total_phys_w = phys_w + shadow_pad * 2;
+                let total_phys_h = phys_h + shadow_pad * 2;
+                let wb_val = build_window_bounds_from_physical_visual(
+                    vis_x,
+                    vis_y,
+                    phys_w,
+                    phys_h,
+                    WINDOW_SHADOW_MARGIN,
+                    scale,
+                );
+                (
+                    wb_val,
+                    disp_id,
+                    Some((outer_x, outer_y, total_phys_w, total_phys_h, scale)),
+                )
+            } else {
+                let (total_w, total_h) = pin_window_total_size(base_w, base_h);
+                let base_bounds = WindowBounds::centered(size(total_w, total_h), cx);
+                let cb = match base_bounds {
+                    WindowBounds::Windowed(b) => WindowBounds::Windowed(Bounds::new(
+                        point(b.origin.x + px(dx), b.origin.y + px(dy)),
+                        b.size,
+                    )),
+                    other => other,
+                };
+                (cb, disp_id, None)
+            }
         };
+
+        #[cfg(not(target_os = "windows"))]
+        let (cascaded_bounds, display_id) = {
+            let base_bounds = WindowBounds::centered(size(total_w, total_h), cx);
+            let cb = match base_bounds {
+                WindowBounds::Windowed(b) => WindowBounds::Windowed(Bounds::new(
+                    point(b.origin.x + px(dx), b.origin.y + px(dy)),
+                    b.size,
+                )),
+                other => other,
+            };
+            (cb, None)
+        };
+
+        #[cfg(target_os = "windows")]
+        let (show_immediately, before_hwnds) = (false, snapshot_own_process_hwnds());
+        #[cfg(not(target_os = "windows"))]
+        let show_immediately = true;
 
         let options = WindowOptions {
             window_bounds: Some(cascaded_bounds),
+            display_id,
             titlebar: None,
-            focus: true,
-            show: true,
+            focus: show_immediately,
+            show: show_immediately,
             kind: WindowKind::PopUp,
             is_movable: true,
             is_resizable: false,
@@ -2863,13 +3278,32 @@ impl ShellController {
         let close_tx = self.pin_close_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
         let mut built_view: Option<Entity<PinStickerView>> = None;
+        let mut native_hwnd: isize = 0;
 
         let opened = cx.open_window(options, |window, cx| {
+            #[cfg(target_os = "windows")]
+            {
+                let scale = target_phys_outer
+                    .map(|(_, _, _, _, s)| s)
+                    .unwrap_or_else(|| window.scale_factor())
+                    .max(0.5);
+                let phys_margin = (WINDOW_SHADOW_MARGIN * scale).round() as i32;
+                let phys_radius = (PIN_CARD_RADIUS * scale).round() as i32;
+                if let Some(raw) =
+                    register_newly_created_pin_sticker_hwnd(&before_hwnds, phys_margin, phys_radius)
+                {
+                    native_hwnd = raw;
+                }
+            }
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
                 wake();
             });
-            let view = cx.new(|cx| PinStickerView::new(runtime, payload, on_close, window, cx));
+            let view = cx.new(|cx| {
+                let mut v = PinStickerView::new(runtime, payload, on_close, window, cx);
+                v.set_native_hwnd(native_hwnd);
+                v
+            });
             built_view = Some(view.clone());
             cx.new(|cx| {
                 gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
@@ -2878,7 +3312,37 @@ impl ShellController {
 
         match (opened, built_view) {
             (Ok(handle), Some(view)) => {
-                self.pin_stickers.push((sticker_id, handle.into(), view));
+                let any_handle: AnyWindowHandle = handle.into();
+                #[cfg(target_os = "windows")]
+                {
+                    let reveal_handle = any_handle;
+                    let raw_hwnd = native_hwnd;
+                    cx.spawn(async move |cx| {
+                        let alive = reveal_handle.update(cx, |_, _, _| {}).is_ok();
+                        if !alive {
+                            return;
+                        }
+                        // Position and size the sticker while still hidden so DirectX resizes
+                        // its swapchain to exact target bounds before the first visible frame.
+                        if raw_hwnd != 0
+                            && let Some((ox, oy, tw, th, _)) = target_phys_outer
+                        {
+                            let _ = apply_pin_sticker_outer_bounds(raw_hwnd, ox, oy, tw, th);
+                        }
+                        let _ = reveal_handle.update(cx, |_, window, _| {
+                            window.refresh();
+                        });
+                        if raw_hwnd != 0 {
+                            show_pin_sticker_window(raw_hwnd);
+                        }
+                        let _ = reveal_handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                    })
+                    .detach();
+                }
+                self.pin_stickers
+                    .push((sticker_id, any_handle, view, native_hwnd));
                 if self.runtime.snapshot_config().pin_hide_panel_after_pin {
                     self.handle_after_paste(cx);
                 }
@@ -2891,27 +3355,38 @@ impl ShellController {
     }
 
     fn sync_pin_stickers_theme(&mut self, cx: &mut App) {
-        self.pin_stickers.retain(|(_, handle, view)| {
+        self.pin_stickers.retain(|(_, handle, view, raw_hwnd)| {
             let view = view.clone();
-            handle
+            let ok = handle
                 .update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.sync_theme(window, cx));
                 })
-                .is_ok()
+                .is_ok();
+            #[cfg(target_os = "windows")]
+            if !ok && *raw_hwnd != 0 {
+                unregister_pin_sticker_hwnd(*raw_hwnd);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = raw_hwnd;
+            ok
         });
     }
 
     fn close_all_pin_stickers(&mut self, cx: &mut App) {
-        for (_, handle, _) in self.pin_stickers.drain(..) {
+        for (_, handle, _, raw_hwnd) in self.pin_stickers.drain(..) {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
+            #[cfg(target_os = "windows")]
+            if raw_hwnd != 0 {
+                unregister_pin_sticker_hwnd(raw_hwnd);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = raw_hwnd;
         }
     }
 
-    fn ensure_window(&mut self, settings_target: Option<Option<SettingsTab>>, cx: &mut App) {
-        let open_settings_immediately = settings_target.is_some();
-        let target_tab = settings_target.flatten();
+    fn ensure_window(&mut self, cx: &mut App) {
         self.quiet_idle_since = None;
         self.idle_reclaimed = false;
         self.close_hover_preview(cx);
@@ -2929,22 +3404,21 @@ impl ShellController {
                 view.update(cx, |ws, cx| {
                     is_pinned = ws.is_window_pinned();
                     was_capsule_standby = ws.stage != FloatingStage::FullPanel;
-                    if was_capsule_standby && open_settings_immediately {
-                        ws.prepare_settings_for_capsule_expand(target_tab, window, cx);
-                        ws.restore_full_panel(true, false, window, cx);
-                    } else {
-                        ws.restore_full_panel(true, false, window, cx);
-                        if open_settings_immediately {
-                            ws.open_settings(target_tab, window, cx);
-                        } else if ws.history_snapshot_dirty && !was_capsule_standby {
-                            ws.history_snapshot_dirty = false;
-                            ws.history.update(cx, |h, cx| h.refresh_items(cx));
-                        }
+                    ws.restore_full_panel(true, false, window, cx);
+                    if ws.history_snapshot_dirty && !was_capsule_standby {
+                        ws.history_snapshot_dirty = false;
+                        ws.history.update(cx, |h, cx| h.refresh_items(cx));
                     }
                 });
                 remember_own_window_hwnd();
                 if !was_capsule_standby {
-                    window.activate_window();
+                    #[cfg(target_os = "windows")]
+                    let skip_activate = should_skip_gpui_activate_for_alt_hold(&cfg);
+                    #[cfg(not(target_os = "windows"))]
+                    let skip_activate = false;
+                    if !skip_activate {
+                        window.activate_window();
+                    }
                     sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
                 }
             });
@@ -2968,24 +3442,37 @@ impl ShellController {
                 return;
             }
             self.active_window = None;
+            reset_own_window_hwnd();
+            if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                sm.mark_hidden();
+            }
         }
 
         self.runtime.remember_foreground_window();
 
-        let visual_w = if open_settings_immediately || !cfg.is_compact_mode {
-            cfg.scaled_dual_width()
+        let visual_w = if !cfg.is_compact_mode {
+            cfg.effective_dual_width()
         } else {
-            cfg.scaled_slim_width()
+            cfg.effective_slim_width()
         };
-        let visual_h = cfg.scaled_window_height();
+        let visual_h = cfg.effective_window_height();
         let pad = WINDOW_SHADOW_MARGIN * 2.0;
 
-        let bounds = WindowBounds::centered(size(px(visual_w + pad), px(visual_h + pad)), cx);
+        let initial_placement = resolve_initial_panel_placement(&cfg, visual_w, visual_h, cx);
+        #[cfg(target_os = "windows")]
+        let (show_immediately, before_hwnds) = {
+            reset_own_window_hwnd();
+            (false, snapshot_own_process_hwnds())
+        };
+        #[cfg(not(target_os = "windows"))]
+        let show_immediately = true;
+
         let options = WindowOptions {
-            window_bounds: Some(bounds),
+            window_bounds: Some(initial_placement.bounds),
+            display_id: initial_placement.display_id,
             titlebar: None,
-            focus: true,
-            show: true,
+            focus: show_immediately,
+            show: show_immediately,
             kind: WindowKind::PopUp,
             is_movable: true,
             is_resizable: true,
@@ -3006,13 +3493,20 @@ impl ShellController {
         let wake_actions = Rc::clone(&self.wake_drain);
         let mut built_view: Option<Entity<AppWorkspaceView>> = None;
         let opened = cx.open_window(options, |window, cx| {
+            #[cfg(target_os = "windows")]
+            {
+                if !bind_newly_created_own_window_hwnd(&before_hwnds) {
+                    remember_own_window_hwnd();
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
             remember_own_window_hwnd();
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
             let rt = Rc::clone(&runtime);
             let act_tx = tx.clone();
             let wake = Rc::clone(&wake_actions);
             let view = cx.new(|cx| {
-                let mut ws = AppWorkspaceView::new(
+                AppWorkspaceView::new(
                     rt,
                     Rc::new(move |act| {
                         let _ = act_tx.send(act);
@@ -3020,11 +3514,7 @@ impl ShellController {
                     }),
                     window,
                     cx,
-                );
-                if open_settings_immediately {
-                    ws.open_settings(target_tab, window, cx);
-                }
-                ws
+                )
             });
             built_view = Some(view.clone());
             cx.new(|cx| {
@@ -3035,31 +3525,109 @@ impl ShellController {
         match (opened, built_view) {
             (Ok(handle), Some(view)) => {
                 let any_handle: AnyWindowHandle = handle.into();
-                remember_own_window_hwnd();
-                let mut scale = 1.0_f32;
-                let _ = any_handle.update(cx, |_, window, _| {
-                    scale = window.scale_factor().max(0.5);
-                    sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
-                });
-                let phys_w = (visual_w * scale).round() as i32;
-                let phys_h = (visual_h * scale).round() as i32;
-                let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
                 let keep_topmost = cfg.blur_behavior != WindowBlurBehavior::AutoHide;
-                if let Some((px_x, px_y)) = compute_popup_visual_origin(PopupPositionInput {
-                    mode: cfg.popup_position,
-                    phys_w,
-                    phys_h,
-                    margin: phys_margin,
-                    cursor_pos: cursor_screen_pos(),
-                    cursor_work_area: cursor_monitor_work_area(),
-                    remembered_origin: cfg.remembered_window_origin,
-                    fallback_work_area: own_window_monitor_work_area(),
-                }) {
-                    apply_own_window_visual_bounds(px_x, px_y, phys_w, phys_h, Some(keep_topmost));
-                }
-                bring_own_window_to_front(keep_topmost);
                 #[cfg(target_os = "windows")]
-                let focused_now = is_own_process_foreground();
+                {
+                    let reveal_handle = any_handle;
+                    let reveal_view = view.clone();
+                    let popup_mode = cfg.popup_position;
+                    let remembered_origin = cfg.remembered_window_origin;
+                    let initial_origin = initial_placement.phys_visual_origin;
+                    let initial_scale = initial_placement.expected_scale;
+                    let skip_gpui_activate = should_skip_gpui_activate_for_alt_hold(&cfg);
+                    cx.spawn(async move |cx| {
+                        let mut still_full_panel = false;
+                        let alive = reveal_handle
+                            .update(cx, |_, _, cx| {
+                                still_full_panel =
+                                    reveal_view.read(cx).stage == FloatingStage::FullPanel;
+                            })
+                            .is_ok();
+                        if !alive {
+                            return;
+                        }
+
+                        // Position & size the window while it is still hidden (no SWP_SHOWWINDOW)
+                        // so DWM never flashes a centered frame or unstyled border before reveal.
+                        let mut scale = initial_scale.max(0.5);
+                        if let Some((px_x, px_y)) = initial_origin {
+                            let phys_w = (visual_w * scale).round() as i32;
+                            let phys_h = (visual_h * scale).round() as i32;
+                            apply_own_window_visual_bounds(
+                                px_x,
+                                px_y,
+                                phys_w,
+                                phys_h,
+                                Some(keep_topmost),
+                            );
+                        }
+
+                        let mut actual_scale = scale;
+                        let alive = reveal_handle
+                            .update(cx, |_, window, cx| {
+                                actual_scale = window.scale_factor().max(0.5);
+                                sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+                                still_full_panel =
+                                    reveal_view.read(cx).stage == FloatingStage::FullPanel;
+                            })
+                            .is_ok();
+                        if !alive {
+                            return;
+                        }
+
+                        if initial_origin.is_none() || (actual_scale - scale).abs() > 0.01 {
+                            scale = actual_scale;
+                            let phys_w = (visual_w * scale).round() as i32;
+                            let phys_h = (visual_h * scale).round() as i32;
+                            let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+                            if let Some((px_x, px_y)) =
+                                compute_popup_visual_origin(PopupPositionInput {
+                                    mode: popup_mode,
+                                    phys_w,
+                                    phys_h,
+                                    margin: phys_margin,
+                                    cursor_pos: cursor_screen_pos(),
+                                    cursor_work_area: cursor_monitor_work_area(),
+                                    remembered_origin,
+                                    fallback_work_area: remembered_origin
+                                        .and_then(|(x, y)| monitor_work_area_for_point(x, y))
+                                        .or_else(own_window_monitor_work_area)
+                                        .or_else(primary_monitor_work_area),
+                                })
+                            {
+                                apply_own_window_visual_bounds(
+                                    px_x,
+                                    px_y,
+                                    phys_w,
+                                    phys_h,
+                                    Some(keep_topmost),
+                                );
+                                let _ = reveal_handle.update(cx, |_, window, _| {
+                                    sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+                                });
+                            }
+                        }
+
+                        if still_full_panel {
+                            let _ = reveal_handle.update(cx, |_, window, _| {
+                                window.refresh();
+                            });
+                            bring_own_window_to_front(keep_topmost);
+                            if !skip_gpui_activate {
+                                let _ = reveal_handle.update(cx, |_, window, _| {
+                                    window.activate_window();
+                                });
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    bring_own_window_to_front(keep_topmost);
+                }
+                #[cfg(target_os = "windows")]
+                let focused_now = false;
                 #[cfg(not(target_os = "windows"))]
                 let focused_now = true;
                 self.active_window = Some((any_handle, view));
@@ -3080,24 +3648,324 @@ impl ShellController {
     }
 
     fn show_panel(&mut self, cx: &mut App) {
-        self.ensure_window(None, cx);
+        if let Some(settings) = &self.settings_window {
+            if settings.restore_main_panel_on_close && self.active_window.is_some() {
+                self.close_settings_window(true, cx);
+                return;
+            }
+            self.close_settings_window(false, cx);
+        }
+        self.ensure_window(cx);
     }
 
-    fn show_settings_inline(&mut self, cx: &mut App) {
-        self.ensure_window(Some(None), cx);
+    fn open_settings_window(&mut self, cx: &mut App) {
+        self.close_hover_preview(cx);
+        self.close_tray_menu(cx);
+
+        if let Some(existing) = &self.settings_window {
+            let handle = existing.handle;
+            let host = existing.host.clone();
+            let raw_hwnd = existing.native_hwnd;
+            let ok = handle
+                .update(cx, |_, window, cx| {
+                    host.update(cx, |h, cx| h.focus_settings(window, cx));
+                    window.activate_window();
+                })
+                .is_ok();
+            if ok {
+                #[cfg(target_os = "windows")]
+                show_pin_sticker_window(raw_hwnd);
+                #[cfg(not(target_os = "windows"))]
+                let _ = raw_hwnd;
+                return;
+            }
+            #[cfg(target_os = "windows")]
+            if raw_hwnd != 0 {
+                unregister_pin_sticker_hwnd(raw_hwnd);
+            }
+            self.settings_window = None;
+        }
+
+        let cfg = self.runtime.snapshot_config();
+        let visual_w = cfg.scaled_dual_width();
+        let visual_h = cfg.scaled_window_height();
+        let pad = WINDOW_SHADOW_MARGIN * 2.0;
+        let restore_main_panel_on_close = self
+            .active_window
+            .as_ref()
+            .is_some_and(|(_, view)| view.read(cx).stage == FloatingStage::FullPanel);
+
+        // Flush any recent manual resize on the main panel before hiding it behind Settings.
+        if restore_main_panel_on_close
+            && let Some((handle, view)) = &self.active_window
+        {
+            let view = view.clone();
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |ws, cx| {
+                    ws.hover_expanded_panel = false;
+                    ws.flush_custom_panel_size(window, cx);
+                });
+            });
+        }
+
+        let main_scale = self
+            .active_window
+            .as_ref()
+            .and_then(|(h, _)| h.update(cx, |_, win, _| win.scale_factor()).ok())
+            .unwrap_or(1.0)
+            .max(0.5);
+
+        #[cfg(target_os = "windows")]
+        let (bounds, display_id, target_outer_phys) = {
+            let work = if restore_main_panel_on_close {
+                own_window_monitor_work_area()
+                    .or_else(cursor_monitor_work_area)
+                    .or_else(primary_monitor_work_area)
+            } else {
+                cursor_monitor_work_area()
+                    .or_else(own_window_monitor_work_area)
+                    .or_else(primary_monitor_work_area)
+            };
+            let displays: Vec<(DisplayId, Bounds<Pixels>)> = cx
+                .displays()
+                .into_iter()
+                .map(|d| (d.id(), d.visible_bounds()))
+                .collect();
+            if let Some(work_area) = work {
+                let (wl, wt, wr, wb) = work_area;
+                let matched_display =
+                    match_display_for_physical_work_area(&displays, work_area).map(|(id, _)| id);
+                let phys_w = (visual_w * main_scale).round() as i32;
+                let phys_h = (visual_h * main_scale).round() as i32;
+                let margin = (DOCK_MARGIN_LOGICAL * main_scale).round() as i32;
+                let min_x = wl + margin;
+                let max_x = (wr - phys_w - margin).max(min_x);
+                let min_y = wt + margin;
+                let max_y = (wb - phys_h - margin).max(min_y);
+                let (vis_x, vis_y) = if restore_main_panel_on_close
+                    && let Some((ml, mt, mr, _mb)) = own_window_visual_rect()
+                {
+                    let pref_x = if ml + phys_w > wr - margin {
+                        mr - phys_w
+                    } else {
+                        ml
+                    };
+                    (pref_x.clamp(min_x, max_x), mt.clamp(min_y, max_y))
+                } else {
+                    (
+                        (wl + (wr - wl - phys_w) / 2).clamp(min_x, max_x),
+                        (wt + (wb - wt - phys_h) / 2).clamp(min_y, max_y),
+                    )
+                };
+                let shadow_pad = (WINDOW_SHADOW_MARGIN * main_scale).round() as i32;
+                (
+                    build_window_bounds_from_physical_visual(
+                        vis_x,
+                        vis_y,
+                        phys_w,
+                        phys_h,
+                        WINDOW_SHADOW_MARGIN,
+                        main_scale,
+                    ),
+                    matched_display,
+                    Some((
+                        vis_x - shadow_pad,
+                        vis_y - shadow_pad,
+                        phys_w + shadow_pad * 2,
+                        phys_h + shadow_pad * 2,
+                    )),
+                )
+            } else {
+                (
+                    WindowBounds::centered(size(px(visual_w + pad), px(visual_h + pad)), cx),
+                    None,
+                    None,
+                )
+            }
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let (bounds, display_id) = (
+            WindowBounds::centered(size(px(visual_w + pad), px(visual_h + pad)), cx),
+            None,
+        );
+
+        #[cfg(target_os = "windows")]
+        let (show_immediately, before_hwnds) = (false, snapshot_own_process_hwnds());
+        #[cfg(not(target_os = "windows"))]
+        let show_immediately = true;
+
+        let options = WindowOptions {
+            window_bounds: Some(bounds),
+            display_id,
+            titlebar: None,
+            focus: show_immediately,
+            show: show_immediately,
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: false,
+            inactive_frame_interval: None,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+
+        let runtime = Rc::clone(&self.runtime);
+        let close_tx = self.action_tx.clone();
+        let wake_close = Rc::clone(&self.wake_drain);
+        let mut built_host: Option<Entity<SettingsHostView>> = None;
+        let mut raw_hwnd: isize = 0;
+
+        let opened = cx.open_window(options, |window, cx| {
+            #[cfg(target_os = "windows")]
+            {
+                let scale = window.scale_factor().max(0.5);
+                let shadow_pad = (WINDOW_SHADOW_MARGIN * scale).round() as i32;
+                let corner_radius = (LayoutSpec::WINDOW_RADIUS * scale).round() as i32;
+                raw_hwnd = register_newly_created_pin_sticker_hwnd(
+                    &before_hwnds,
+                    shadow_pad,
+                    corner_radius,
+                )
+                .unwrap_or(0);
+            }
+            let on_close: SettingsCloseCallback = Rc::new(move |_, _| {
+                let _ = close_tx.send(ShellAction::CloseSettingsWindow);
+                wake_close();
+            });
+            let host = cx.new(|cx| {
+                let mut view = SettingsHostView::new(runtime, on_close, window, cx);
+                #[cfg(target_os = "windows")]
+                view.set_native_hwnd(raw_hwnd);
+                view
+            });
+            built_host = Some(host.clone());
+            cx.new(|cx| {
+                gpui_kit::base::Root::new(host, window, cx).bg(gpui_kit::transparent_black())
+            })
+        });
+
+        if let (Ok(handle), Some(host)) = (opened, built_host) {
+            let any_handle: AnyWindowHandle = handle.into();
+            self.settings_window = Some(SettingsWindowState {
+                handle: any_handle,
+                host: host.clone(),
+                native_hwnd: raw_hwnd,
+                restore_main_panel_on_close,
+            });
+            #[cfg(target_os = "windows")]
+            {
+                let reveal_handle = any_handle;
+                let reveal_host = host;
+                let hide_main = restore_main_panel_on_close;
+                cx.spawn(async move |cx| {
+                    let mut actual_scale = main_scale;
+                    let alive = reveal_handle
+                        .update(cx, |_, window, cx| {
+                            actual_scale = window.scale_factor().max(0.5);
+                            reveal_host.update(cx, |h, cx| h.focus_settings(window, cx));
+                            window.refresh();
+                        })
+                        .is_ok();
+                    if !alive {
+                        return;
+                    }
+                    if raw_hwnd != 0 {
+                        if let Some((ox, oy, tw, th)) = target_outer_phys {
+                            let (ax, ay, aw, ah) = if (actual_scale - main_scale).abs() > 0.01 {
+                                let sp = (WINDOW_SHADOW_MARGIN * actual_scale).round() as i32;
+                                let pw = (visual_w * actual_scale).round() as i32;
+                                let ph = (visual_h * actual_scale).round() as i32;
+                                (ox, oy, pw + sp * 2, ph + sp * 2)
+                            } else {
+                                (ox, oy, tw, th)
+                            };
+                            let _ = apply_pin_sticker_outer_bounds(raw_hwnd, ax, ay, aw, ah);
+                        }
+                        show_pin_sticker_window(raw_hwnd);
+                    }
+                    let _ = reveal_handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                        window.refresh();
+                    });
+                    // Hide the main panel AFTER Settings is visible so the user never sees a
+                    // desktop flash and the main panel's 328px/680px swapchain stays intact.
+                    if hide_main {
+                        hide_own_window_keep_state();
+                    }
+                })
+                .detach();
+            }
+        }
     }
 
-    fn show_settings_tab_inline(&mut self, tab: SettingsTab, cx: &mut App) {
-        self.ensure_window(Some(Some(tab)), cx);
+    fn close_settings_window(&mut self, restore_main_if_requested: bool, cx: &mut App) {
+        let Some(state) = self.settings_window.take() else {
+            return;
+        };
+
+        // Step 1: Reveal the untouched main panel FIRST so returning to Slim/Dual clipboard is
+        // instantaneous and 100% zero-flash (no resize, no SetWindowPos move, no morph).
+        if restore_main_if_requested
+            && state.restore_main_panel_on_close
+            && let Some((main_handle, main_view)) = self.active_window.as_ref().cloned()
+        {
+            let cfg = self.runtime.snapshot_config();
+            let mut is_pinned = false;
+            let ok = main_handle
+                .update(cx, |_, window, cx| {
+                    main_view.update(cx, |ws, cx| {
+                        is_pinned = ws.is_window_pinned();
+                        ws.hover_expanded_panel = false;
+                        ws.is_focused = true;
+                        ws.stage = FloatingStage::FullPanel;
+                        if ws.history_snapshot_dirty {
+                            ws.history_snapshot_dirty = false;
+                            ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                        }
+                        ws.history.update(cx, |h, cx| h.focus_search(window, cx));
+                        cx.notify();
+                    });
+                })
+                .is_ok();
+            if ok {
+                let keep_topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                bring_own_window_to_front(keep_topmost);
+                let _ = main_handle.update(cx, |_, window, _| {
+                    window.activate_window();
+                });
+                self.last_window_focused = true;
+                self.awaiting_initial_focus = false;
+                self.blur_started_at = None;
+                self.panel_opened_at = Some(Instant::now());
+                self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(380));
+                if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                    sm.mark_shown();
+                }
+            }
+        }
+
+        // Step 2: Close the Settings window after the main panel is already visible.
+        #[cfg(target_os = "windows")]
+        if state.native_hwnd != 0 {
+            unregister_pin_sticker_hwnd(state.native_hwnd);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = state.native_hwnd;
+        let _ = state.handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
     }
 
     fn hide_panel(&mut self, cx: &mut App) {
         self.destroy_hover_preview(cx);
-        if let Some((handle, _)) = self.active_window.take() {
-            let _ = handle.update(cx, |_, window, _cx| {
+        if let Some((handle, view)) = self.active_window.take() {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |ws, cx| ws.flush_custom_panel_size(window, cx));
                 window.remove_window();
             });
         }
+        reset_own_window_hwnd();
         self.last_window_focused = false;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
@@ -3187,11 +4055,11 @@ impl ShellController {
         match action {
             TrayAction::ShowOrHide => {
                 self.close_tray_menu(cx);
-                let is_full_visible_and_active =
-                    (self.last_window_focused || self.awaiting_initial_focus)
-                        && self.active_window.as_ref().is_some_and(|(_, view)| {
-                            view.read(cx).stage == FloatingStage::FullPanel
-                        });
+                let is_full_visible_and_active = self.settings_window.is_none()
+                    && (self.last_window_focused || self.awaiting_initial_focus)
+                    && self.active_window.as_ref().is_some_and(|(_, view)| {
+                        view.read(cx).stage == FloatingStage::FullPanel
+                    });
                 if is_full_visible_and_active {
                     let blur_mode = self.runtime.snapshot_config().blur_behavior;
                     if blur_mode == WindowBlurBehavior::AutoHide {
@@ -3216,9 +4084,10 @@ impl ShellController {
                 self.runtime.notify_ui(UiEvent::HistoryUpdated);
             }
             TrayAction::OpenSettings => {
-                self.show_settings_inline(cx);
+                self.open_settings_window(cx);
             }
             TrayAction::Quit => {
+                self.close_settings_window(false, cx);
                 self.close_all_pin_stickers(cx);
                 self.destroy_hover_preview(cx);
                 self.close_tray_menu(cx);
@@ -3228,12 +4097,38 @@ impl ShellController {
     }
 
     fn poll_tray_menu_focus(&mut self, cx: &mut App) {
-        let Some((handle, opened_at)) = self.tray_menu_window else {
+        let Some(state) = self.tray_menu_window.as_mut() else {
             return;
         };
-        if opened_at.elapsed() < Duration::from_millis(220) {
+
+        let any_btn_down = is_any_mouse_button_down();
+        if !any_btn_down {
+            state.armed_outside_click = true;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if state.armed_outside_click
+                && any_btn_down
+                && is_cursor_over_tray_popup() == Some(false)
+            {
+                self.close_tray_menu(cx);
+                return;
+            }
+            let fg_now = is_tray_popup_foreground();
+            if fg_now {
+                state.saw_foreground = true;
+            } else if state.saw_foreground {
+                self.close_tray_menu(cx);
+                return;
+            }
+        }
+
+        if state.opened_at.elapsed() < Duration::from_millis(220) {
             return;
         }
+
+        let handle = state.handle;
         let mut still_active = false;
         let ok = handle
             .update(cx, |_, window, _| {
@@ -3242,7 +4137,29 @@ impl ShellController {
             .is_ok();
         if !ok {
             self.tray_menu_window = None;
-        } else if !still_active {
+            reset_transient_popup_hwnd();
+            return;
+        }
+
+        #[cfg(target_os = "windows")]
+        let should_close = {
+            let saw_fg = self
+                .tray_menu_window
+                .as_ref()
+                .is_some_and(|s| s.saw_foreground);
+            if saw_fg {
+                !still_active || !is_tray_popup_foreground()
+            } else {
+                // If Windows ForegroundLock blocked initial focus steal from taskbar, keep the
+                // menu open until the user clicks outside, selects an item, presses Esc, or opens
+                // the main panel (already handled by `armed_outside_click` above).
+                false
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let should_close = !still_active;
+
+        if should_close {
             self.close_tray_menu(cx);
         }
     }
@@ -3250,6 +4167,13 @@ impl ShellController {
     fn poll_focus_and_docking(&mut self, cx: &mut App) {
         if self.tray_menu_window.is_some() {
             return;
+        }
+        if let Some(settings) = &self.settings_window {
+            let alive = settings.handle.update(cx, |_, _, _| {}).is_ok();
+            if alive {
+                return;
+            }
+            self.close_settings_window(true, cx);
         }
         if is_blind_dragging() {
             if !is_left_mouse_button_down()
@@ -3288,7 +4212,6 @@ impl ShellController {
             ws_hover_entered,
             ws_hover_left,
             ws_hover_expanded,
-            on_settings,
             window_pinned,
             editing_form,
         ) = {
@@ -3299,7 +4222,6 @@ impl ShellController {
                 ws.hover_entered_at,
                 ws.hover_left_at,
                 ws.hover_expanded_panel,
-                ws.is_on_settings(),
                 ws.is_window_pinned(),
                 ws.is_editing_inline_form(cx),
             )
@@ -3333,6 +4255,10 @@ impl ShellController {
                     .is_ok();
                 if !ok {
                     self.active_window = None;
+                    reset_own_window_hwnd();
+                    if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                        sm.mark_hidden();
+                    }
                     self.close_hover_preview(cx);
                     return;
                 }
@@ -3355,6 +4281,10 @@ impl ShellController {
                 .is_ok();
             if !ok {
                 self.active_window = None;
+                reset_own_window_hwnd();
+                if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                    sm.mark_hidden();
+                }
                 self.close_hover_preview(cx);
                 return;
             }
@@ -3398,9 +4328,7 @@ impl ShellController {
                 self.last_window_focused = false;
                 self.awaiting_initial_focus = false;
                 if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                    if !on_settings {
-                        self.hide_panel(cx);
-                    }
+                    self.hide_panel(cx);
                 } else if !in_capsule {
                     self.enter_standby_for_config(cx);
                 }
@@ -3417,9 +4345,7 @@ impl ShellController {
                     self.awaiting_initial_focus = false;
                     self.panel_opened_at = None;
                     if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                        if !on_settings {
-                            self.hide_panel(cx);
-                        }
+                        self.hide_panel(cx);
                     } else {
                         self.enter_standby_for_config(cx);
                     }
@@ -3430,7 +4356,16 @@ impl ShellController {
 
     fn drain_pending_actions(&mut self, cx: &mut App) {
         while let Ok(closed_sid) = self.pin_close_rx.try_recv() {
-            self.pin_stickers.retain(|(sid, _, _)| *sid != closed_sid);
+            self.pin_stickers.retain(|(sid, _, _, raw_hwnd)| {
+                let keep = *sid != closed_sid;
+                #[cfg(target_os = "windows")]
+                if !keep && *raw_hwnd != 0 {
+                    unregister_pin_sticker_hwnd(*raw_hwnd);
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = raw_hwnd;
+                keep
+            });
         }
 
         while let Ok(act) = self.tray_menu_rx.try_recv() {
@@ -3472,10 +4407,8 @@ impl ShellController {
                     }
                 }
                 ShellAction::Panel(PanelRequest::AfterPaste) => self.handle_after_paste(cx),
-                ShellAction::Panel(PanelRequest::OpenSettings) => self.show_settings_inline(cx),
-                ShellAction::Panel(PanelRequest::OpenSettingsAbout) => {
-                    self.show_settings_tab_inline(SettingsTab::AboutUpdates, cx)
-                }
+                ShellAction::Panel(PanelRequest::OpenSettings) => self.open_settings_window(cx),
+                ShellAction::CloseSettingsWindow => self.close_settings_window(true, cx),
                 ShellAction::Panel(PanelRequest::ToggleCompact) => {
                     self.close_hover_preview(cx);
                     if let Some((handle, view)) = &self.active_window {
@@ -3503,6 +4436,18 @@ impl ShellController {
                 ShellAction::Panel(PanelRequest::HoverPreview(req)) => {
                     self.request_hover_preview(req, cx);
                 }
+                ShellAction::Panel(PanelRequest::CopyHoverPreviewSelection) => {
+                    if self.hover_preview_visible
+                        && let Some((handle, view)) = &self.hover_preview_window
+                    {
+                        let view = view.clone();
+                        let _ = handle.update(cx, |_, _, cx| {
+                            view.update(cx, |v, cx| {
+                                let _ = v.copy_active_selection(cx);
+                            });
+                        });
+                    }
+                }
                 ShellAction::Panel(PanelRequest::PinToScreen(item_id)) => {
                     self.open_pin_sticker(item_id, cx);
                 }
@@ -3514,6 +4459,22 @@ impl ShellController {
         }
     }
 
+    /// Returns `true` only when the main floating panel currently exists and is actively shown
+    /// in `FullPanel` stage (not hidden behind Settings, not collapsed to mini-capsule, and not
+    /// closing/waiting to shrink).
+    fn is_panel_actually_shown(&self, cx: &App) -> bool {
+        if self.settings_window.is_some() {
+            return false;
+        }
+        let Some((_, view)) = &self.active_window else {
+            return false;
+        };
+        let ws = view.read(cx);
+        ws.stage == FloatingStage::FullPanel
+            && ws.locked_shell_rect.is_none()
+            && !ws.shell_morph.is_some_and(|m| m.is_closing_to_idle())
+    }
+
     fn tick(&mut self, cx: &mut App) {
         self.poll_tray_menu_focus(cx);
         self.drain_pending_actions(cx);
@@ -3521,14 +4482,34 @@ impl ShellController {
 
         self.poll_focus_and_docking(cx);
 
+        // Keep `HotkeyTriggerStateMachine` synchronized with the true visual panel state before
+        // processing hotkeys so a collapsed/closed panel can never swallow the next press as `Hide`.
+        if !self.is_panel_actually_shown(cx)
+            && let Ok(mut sm) = self.runtime.trigger_sm.lock()
+            && sm.is_visible()
+        {
+            sm.mark_hidden();
+        }
+
         let cfg = self.runtime.snapshot_config();
         let (hk_event, toggle_outcome) = self.runtime.handle_hotkey_tick();
+        let mut just_shown_this_tick = false;
 
         if let Some(ev) = hk_event {
             match ev {
                 HotkeyEventKind::TogglePanelPressed => match toggle_outcome {
                     TriggerOutcome::Show => {
+                        just_shown_this_tick = true;
                         self.show_panel(cx);
+                        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                            if cfg.hotkey_trigger_mode == HotkeyTriggerMode::SmartHybrid
+                                && !is_hotkey_any_key_held(&cfg.toggle_hotkey)
+                            {
+                                sm.clear_hold_session();
+                            } else {
+                                sm.refresh_hold_timer(Instant::now());
+                            }
+                        }
                         if is_hotkey_main_key_held(&cfg.toggle_hotkey)
                             && let Some((handle, view)) = self.active_window.as_ref().cloned()
                         {
@@ -3556,12 +4537,14 @@ impl ShellController {
                     TriggerOutcome::None => {}
                 },
                 HotkeyEventKind::ToggleCompactPressed => {
-                    self.close_hover_preview(cx);
-                    if let Some((handle, view)) = &self.active_window {
-                        let view = view.clone();
-                        let _ = handle.update(cx, |_, window, cx| {
-                            view.update(cx, |ws, cx| ws.toggle_compact_animated(window, cx));
-                        });
+                    if self.settings_window.is_none() {
+                        self.close_hover_preview(cx);
+                        if let Some((handle, view)) = &self.active_window {
+                            let view = view.clone();
+                            let _ = handle.update(cx, |_, window, cx| {
+                                view.update(cx, |ws, cx| ws.toggle_compact_animated(window, cx));
+                            });
+                        }
                     }
                 }
                 HotkeyEventKind::TogglePausePressed => {
@@ -3577,7 +4560,7 @@ impl ShellController {
             .lock()
             .map(|sm| sm.needs_modifier_polling())
             .unwrap_or(false);
-        if needs_poll {
+        if !just_shown_this_tick && needs_poll {
             let held = is_hotkey_any_key_held(&cfg.toggle_hotkey);
             let outcome = self
                 .runtime
@@ -3643,6 +4626,22 @@ impl ShellController {
                 set_own_window_topmost(topmost);
                 self.sync_pin_stickers_theme(cx);
             }
+            if (config_changed || update_changed)
+                && let Some(settings) = &self.settings_window
+            {
+                let handle = settings.handle;
+                let host = settings.host.clone();
+                let alive = handle
+                    .update(cx, |_, window, cx| {
+                        host.update(cx, |h, cx| {
+                            h.sync_updates(config_changed, update_changed, window, cx);
+                        });
+                    })
+                    .is_ok();
+                if !alive {
+                    self.close_settings_window(true, cx);
+                }
+            }
             if let Some((handle, view)) = &self.active_window {
                 let view = view.clone();
                 let res = handle.update(cx, |_, window, cx| {
@@ -3658,6 +4657,10 @@ impl ShellController {
                 });
                 if res.is_err() {
                     self.active_window = None;
+                    reset_own_window_hwnd();
+                    if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                        sm.mark_hidden();
+                    }
                 }
             }
             if history_changed {
@@ -3731,6 +4734,7 @@ fn next_hover_bridge_action(
 }
 
 /// Computes logical popup bounds beside the main window on non-Windows platforms.
+#[cfg(not(target_os = "windows"))]
 fn compute_logical_popup_bounds(
     main_bounds: Bounds<gpui_kit::Pixels>,
     row_visual_center_y: f32,
@@ -3987,5 +4991,97 @@ mod tests {
         );
         assert_eq!((tx, ty), (1400, 280));
         assert_eq!((lx, ly), (172.0, 0.0));
+    }
+
+    #[test]
+    fn initial_panel_bounds_match_mixed_dpi_and_negative_monitor_coordinates() {
+        let primary_id = DisplayId::new(1);
+        let left_hidpi_id = DisplayId::new(2);
+        // Primary 1920x1040 @ 100% (1.0x), Secondary left monitor [-2880..0, 0..1560] @ 150% (1.5x)
+        let displays = vec![
+            (
+                primary_id,
+                Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1040.0))),
+            ),
+            (
+                left_hidpi_id,
+                Bounds::new(point(px(-1920.0), px(0.0)), size(px(1920.0), px(1040.0))),
+            ),
+        ];
+
+        let matched_primary =
+            match_display_for_physical_work_area(&displays, (0, 0, 1920, 1040));
+        assert_eq!(matched_primary, Some((primary_id, 1.0)));
+
+        let matched_left =
+            match_display_for_physical_work_area(&displays, (-2880, 0, 0, 1560));
+        assert_eq!(matched_left, Some((left_hidpi_id, 1.5)));
+
+        // AutoEdge on the 150% left monitor converts back to exact physical outer coordinates
+        let scale = 1.5_f32;
+        let phys_w = (680.0 * scale).round() as i32; // 1020
+        let phys_h = (420.0 * scale).round() as i32; // 630
+        let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32; // 18
+        let vis = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::AutoEdge,
+            phys_w,
+            phys_h,
+            margin: phys_margin,
+            cursor_pos: Some((-500, 400)),
+            cursor_work_area: Some((-2880, 0, 0, 1560)),
+            remembered_origin: None,
+            fallback_work_area: Some((0, 0, 1920, 1040)),
+        });
+        assert_eq!(vis, Some((-1038, 465)));
+
+        if let Some((vx, vy)) = vis {
+            let wb =
+                build_window_bounds_from_physical_visual(vx, vy, phys_w, phys_h, 52.0, scale);
+            let b = wb.get_bounds();
+            let shadow_pad = (52.0 * scale).round() as i32; // 78
+            assert_eq!((f32::from(b.origin.x) * scale).round() as i32, vx - shadow_pad);
+            assert_eq!((f32::from(b.origin.y) * scale).round() as i32, vy - shadow_pad);
+            assert_eq!(
+                (f32::from(b.size.width) * scale).round() as i32,
+                phys_w + shadow_pad * 2
+            );
+            assert_eq!(
+                (f32::from(b.size.height) * scale).round() as i32,
+                phys_h + shadow_pad * 2
+            );
+        }
+    }
+
+    #[test]
+    fn hover_preview_and_tray_menu_compute_exact_bounds_on_negative_left_monitor() {
+        let left_work = (-1920, 0, 0, 1040);
+        let main_rect = (-700, 200, -20, 620);
+        let placement = HoverPopupPlacement {
+            phys_canvas_w: 360,
+            phys_canvas_h: 340,
+            phys_card_w: 320,
+            phys_card_h: 220,
+            phys_card_radius: 10,
+            phys_shadow_margin: 52,
+            phys_row_center_y: 320,
+            gap_phys: 8,
+        };
+        let (vis_x, _vis_y, on_left) =
+            compute_hover_preview_physical_placement(main_rect, left_work, placement);
+        // On a negative-coordinate left monitor, main_l (-700) - 8 - 320 = -1028 >= -1916 -> fits left!
+        assert!(on_left);
+        assert_eq!(vis_x, -700 - 8 - 360);
+
+        // Near left edge of left monitor -> flips cleanly to the right side of the panel.
+        let left_edge_main = (-1908, 200, -1228, 620);
+        let (vis_x_r, _, on_left_r) =
+            compute_hover_preview_physical_placement(left_edge_main, left_work, placement);
+        assert!(!on_left_r);
+        assert_eq!(vis_x_r, -1228 + 8);
+
+        // Tray menu near bottom-right of left monitor opens upward and clamps inside work area.
+        let (tx, ty) = compute_tray_menu_physical_origin(-40, 1030, 200, 178, left_work);
+        assert_eq!(tx, -208);
+        assert_eq!(ty, 1030 - 178 - 8);
     }
 }

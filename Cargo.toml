@@ -11,12 +11,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 authors = ["ClipboardX Contributors"]
-repository = "https://github.com/GXSZone/ClipboardX"
+repository = "https://github.com/RichardQt/ClipboardX"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -65,6 +65,7 @@ image = { version = "0.25.10", default-features = false, features = [
     "png",
     "jpeg",
     "webp",
+    "bmp",
 ] }
 
 # Platform Native Bridges

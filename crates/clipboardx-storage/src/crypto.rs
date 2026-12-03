@@ -138,6 +138,18 @@ impl BlobStore {
 
     /// Generates and stores an encrypted PNG thumbnail (max edge 320px) for image payloads.
     pub fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError> {
+        const MAX_THUMB_SOURCE_PIXELS: u64 = 25_000_000;
+        let reader = image::ImageReader::new(Cursor::new(png_bytes))
+            .with_guessed_format()
+            .map_err(|err| StorageError::BlobIo(format!("probe image format failed: {err}")))?;
+        let (w, h) = reader
+            .into_dimensions()
+            .map_err(|err| StorageError::BlobIo(format!("probe image dimensions failed: {err}")))?;
+        if w == 0 || h == 0 || u64::from(w).saturating_mul(u64::from(h)) > MAX_THUMB_SOURCE_PIXELS {
+            return Err(StorageError::BlobIo(format!(
+                "image dimensions {w}x{h} exceed thumbnail safety guardrail"
+            )));
+        }
         let decoded = image::load_from_memory(png_bytes)
             .map_err(|err| StorageError::BlobIo(format!("decode image for thumb failed: {err}")))?;
         let thumb = decoded.thumbnail(THUMB_MAX_EDGE, THUMB_MAX_EDGE);

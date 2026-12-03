@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
+use std::fs;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
@@ -14,13 +16,26 @@ use clipboard_rs::{
     ContentFormat, RustImageData, WatcherShutdown,
 };
 use clipboardx_model::{
-    CapturedClipboardEvent, ClipboardEventHandler, ClipboardPayload, PlatformError,
+    CapturedClipboardEvent, ClipKind, ClipboardEventHandler, ClipboardPayload, PlatformError,
 };
-use image::ImageFormat;
+use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use sha2::{Digest, Sha256};
 
 use crate::ffi;
 use crate::privacy::{CaptureGate, SelfWriteSuppressor};
+
+/// Guardrail #1: Hard single-image payload/file cap (16 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Guardrail #2a: Pre-decode total pixel count cap (25 MP) against decompression bombs.
+pub const MAX_IMAGE_PIXELS: u64 = 25_000_000;
+/// Guardrail #2b: Pre-decode estimated uncompressed RGBA buffer cap (128 MiB).
+pub const MAX_IMAGE_DECODED_BYTES: u64 = 128 * 1024 * 1024;
+/// Guardrail #3: Longest-edge downscale cap (2560px) for oversized non-PNG images.
+pub const NON_PNG_MAX_EDGE: u32 = 2560;
+/// Threshold for filtering out bulk file move/copy operations originating from Explorer / Finder.
+pub const FILE_MANAGER_BULK_FILE_THRESHOLD: usize = 20;
 
 enum WatcherBackend {
     Native(WatcherShutdown),
@@ -68,7 +83,11 @@ impl ClipboardHandler for HandlerAdapter {
             return;
         }
 
-        let Some((payload, hash)) = read_clipboard_payload(&ctx) else {
+        let Some((payload, hash)) = read_clipboard_payload_with_source(
+            &ctx,
+            win_info.app_name.as_deref(),
+            win_info.app_id.as_deref(),
+        ) else {
             return;
         };
 
@@ -76,6 +95,7 @@ impl ClipboardHandler for HandlerAdapter {
             return;
         }
 
+        let is_image = payload.kind() == ClipKind::Image;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -87,6 +107,11 @@ impl ClipboardHandler for HandlerAdapter {
             source_app_id: win_info.app_id,
             captured_at_ms: now_ms,
         });
+
+        // Guardrail #5: Reclaim temporary decode/encode buffers promptly after ingesting images.
+        if is_image {
+            ffi::trim_process_working_set();
+        }
     }
 }
 
@@ -277,7 +302,7 @@ pub fn write_clipboard_payload(
         .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
 
     let hash = payload_hash(payload);
-    suppressor.suppress_for(hash, Duration::from_millis(800));
+    suppressor.suppress_for(hash, Duration::from_millis(1500));
 
     match payload {
         ClipboardPayload::Text { plain } => ctx
@@ -313,15 +338,379 @@ pub fn write_clipboard_payload(
 /// spreadsheet cells copied from Excel/WPS or formatted Word/browser selections that also
 /// place a fallback preview bitmap on the clipboard) should take precedence over `Image`.
 fn prefer_rich_text_over_image(plain: Option<&str>, html: Option<&str>, rtf: Option<&str>) -> bool {
-    plain.is_some_and(|p| !p.trim().is_empty()) && (html.is_some() || rtf.is_some())
+    let Some(p) = plain.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if html.is_none() && rtf.is_none() {
+        return false;
+    }
+    // Screenshot/browser image copies sometimes accompany an image bitmap with an `<img ...>` HTML
+    // fragment plus a single local image file path as plain text — never let RichText steal those.
+    if let Some(path) = resolve_local_file_path(p)
+        && is_supported_image_extension(&path)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_chat_app_source(app_name: Option<&str>, app_id: Option<&str>) -> bool {
+    const CHAT_TOKENS: &[&str] = &[
+        "wechat",
+        "weixin",
+        "wxwork",
+        "wecom",
+        "qq",
+        "tim",
+        "feishu",
+        "lark",
+        "dingtalk",
+        "telegram",
+        "discord",
+        "slack",
+        "whatsapp",
+        "微信",
+        "企业微信",
+        "飞书",
+        "钉钉",
+    ];
+    let matches_token = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        CHAT_TOKENS
+            .iter()
+            .any(|tok| lower.contains(tok) || raw.contains(tok))
+    };
+    app_name.is_some_and(matches_token) || app_id.is_some_and(matches_token)
+}
+
+fn is_screenshot_app_source(app_name: Option<&str>, app_id: Option<&str>) -> bool {
+    const SCREENSHOT_TOKENS: &[&str] = &[
+        "pixpin",
+        "snipaste",
+        "sharex",
+        "flameshot",
+        "greenshot",
+        "picpick",
+        "faststone",
+        "snippingtool",
+        "screenclippinghost",
+        "fscapture",
+    ];
+    let matches_token = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        SCREENSHOT_TOKENS.iter().any(|tok| lower.contains(tok))
+    };
+    app_name.is_some_and(matches_token) || app_id.is_some_and(matches_token)
+}
+
+fn is_cached_screenshot_or_chat_image_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    const PATH_HINTS: &[&str] = &[
+        "\\pixpin\\",
+        "/pixpin/",
+        "pixpin_",
+        "\\snipaste\\",
+        "/snipaste/",
+        "snipaste_",
+        "\\wechat files\\",
+        "\\xwechat_files\\",
+        "\\tencent files\\",
+    ];
+    PATH_HINTS.iter().any(|hint| lower.contains(hint))
+}
+
+/// Decides whether a single image file path placed in `CF_HDROP` / `text/uri-list` should be
+/// promoted to a first-class encrypted `ClipKind::Image` entry.
+fn should_promote_single_image_file(
+    path: &Path,
+    has_clipboard_bitmap: bool,
+    source_app_name: Option<&str>,
+    source_app_id: Option<&str>,
+) -> bool {
+    if !is_supported_image_extension(path) {
+        return false;
+    }
+    has_clipboard_bitmap
+        || is_chat_app_source(source_app_name, source_app_id)
+        || is_screenshot_app_source(source_app_name, source_app_id)
+        || is_cached_screenshot_or_chat_image_path(path)
+}
+
+fn has_any_clipboard_image(ctx: &ClipboardContext) -> bool {
+    ctx.has(ContentFormat::Image) || ffi::has_native_clipboard_image()
+}
+
+/// Reads an image payload from the OS clipboard using a 3-tier fallback chain:
+/// 1. Lossless native `"PNG"` / `"image/png"` bytes (validated before decode);
+/// 2. `clipboard-rs` `get_image()`;
+/// 3. Native Windows GDI `CF_BITMAP` + `GetDIBits` (resilient to Qt/PixPin `CF_DIBV5` headers).
+fn read_clipboard_image_payload(ctx: &ClipboardContext) -> Option<ClipboardPayload> {
+    if let Some(png_bytes) = ffi::read_native_clipboard_png_bytes(MAX_IMAGE_BYTES)
+        && let Ok(reader) = ImageReader::new(Cursor::new(&png_bytes)).with_guessed_format()
+        && let Ok((w, h)) = reader.into_dimensions()
+        && validate_image_dimensions(w, h)
+    {
+        return Some(ClipboardPayload::Image {
+            png_bytes,
+            width: w,
+            height: h,
+        });
+    }
+
+    if let Ok(img) = ctx.get_image()
+        && !img.is_empty()
+        && let Ok(dyn_img) = img.get_dynamic_image()
+        && let Some(payload) = encode_dynamic_image_within_cap(dyn_img)
+    {
+        return Some(payload);
+    }
+
+    if let Some((w, h, rgba)) =
+        ffi::read_native_clipboard_bitmap_rgba(MAX_IMAGE_PIXELS, MAX_IMAGE_DECODED_BYTES)
+        && let Some(buf) = image::RgbaImage::from_raw(w, h, rgba)
+    {
+        return encode_dynamic_image_within_cap(image::DynamicImage::ImageRgba8(buf));
+    }
+
+    None
+}
+
+fn is_file_manager_source(app_name: Option<&str>, app_id: Option<&str>) -> bool {
+    const FM_TOKENS: &[&str] = &[
+        "explorer",
+        "finder",
+        "nautilus",
+        "dolphin",
+        "thunar",
+        "nemo",
+        "文件资源管理器",
+    ];
+    let matches_token = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        FM_TOKENS
+            .iter()
+            .any(|tok| lower.contains(tok) || raw.contains(tok))
+    };
+    app_name.is_some_and(matches_token) || app_id.is_some_and(matches_token)
+}
+
+fn should_skip_bulk_file_copy(
+    files: &[String],
+    app_name: Option<&str>,
+    app_id: Option<&str>,
+) -> bool {
+    files.len() >= FILE_MANAGER_BULK_FILE_THRESHOLD && is_file_manager_source(app_name, app_id)
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_local_file_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = trimmed.strip_prefix("file:///") {
+        let decoded = percent_decode_uri_path(stripped);
+        #[cfg(target_os = "windows")]
+        {
+            return Some(PathBuf::from(decoded.replace('/', "\\")));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Some(PathBuf::from(format!("/{decoded}")));
+        }
+    }
+    if let Some(stripped) = trimmed.strip_prefix("file://") {
+        return Some(PathBuf::from(percent_decode_uri_path(stripped)));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn is_supported_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp"
+            )
+        })
+}
+
+/// Guardrail #2: Validates image header dimensions before allocating any pixel buffer.
+pub fn validate_image_dimensions(width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let decoded_rgba_bytes = pixels.saturating_mul(4);
+    pixels <= MAX_IMAGE_PIXELS && decoded_rgba_bytes <= MAX_IMAGE_DECODED_BYTES
+}
+
+/// Guardrail #3: Computes proportional dimensions capped to `max_edge` when oversized.
+pub fn compute_downscaled_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= max_edge || longest == 0 || max_edge == 0 {
+        return (width, height);
+    }
+    let scale = f64::from(max_edge) / f64::from(longest);
+    let target_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_edge);
+    let target_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_edge);
+    (target_w, target_h)
+}
+
+/// Safely loads a single local image file (e.g. copied from WeChat/QQ/Feishu/DingTalk/Telegram)
+/// into a normalized `ClipboardPayload::Image` while enforcing 16 MiB size cap, pre-decode
+/// 25 MP / 128 MiB decompression bomb guard, and 2560px smart downscaling for non-PNG images.
+fn load_safe_image_file(path: &Path) -> Option<ClipboardPayload> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES {
+        tracing::debug!(
+            path = %path.display(),
+            bytes = meta.len(),
+            "skipping chat image file outside 1..=16 MiB guardrail"
+        );
+        return None;
+    }
+
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let format = reader.format();
+    let (orig_w, orig_h) = reader.into_dimensions().ok()?;
+    if !validate_image_dimensions(orig_w, orig_h) {
+        tracing::warn!(
+            path = %path.display(),
+            width = orig_w,
+            height = orig_h,
+            "blocked oversized/decompression-bomb image before decode"
+        );
+        return None;
+    }
+
+    // Fast path: keep compliant PNG bytes directly without extra decode/re-encode RAM spike.
+    if format == Some(ImageFormat::Png) && meta.len() <= MAX_IMAGE_BYTES {
+        let raw_png = fs::read(path).ok()?;
+        if (raw_png.len() as u64) <= MAX_IMAGE_BYTES {
+            return Some(ClipboardPayload::Image {
+                png_bytes: raw_png,
+                width: orig_w,
+                height: orig_h,
+            });
+        }
+    }
+
+    let mut decoder = ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
+    if orientation != Orientation::NoTransforms {
+        decoded.apply_orientation(orientation);
+    }
+    let (cur_w, cur_h) = (decoded.width(), decoded.height());
+    let is_png = format == Some(ImageFormat::Png);
+    let processed = if !is_png && cur_w.max(cur_h) > NON_PNG_MAX_EDGE {
+        let (tw, th) = compute_downscaled_dimensions(cur_w, cur_h, NON_PNG_MAX_EDGE);
+        decoded.resize_exact(tw, th, FilterType::Triangle)
+    } else {
+        decoded
+    };
+
+    encode_dynamic_image_within_cap(processed)
+}
+
+fn encode_dynamic_image_within_cap(mut dyn_img: image::DynamicImage) -> Option<ClipboardPayload> {
+    if !validate_image_dimensions(dyn_img.width(), dyn_img.height()) {
+        return None;
+    }
+    for cap_edge in [None, Some(NON_PNG_MAX_EDGE), Some(1920)] {
+        if let Some(edge) = cap_edge
+            && dyn_img.width().max(dyn_img.height()) > edge
+        {
+            let (tw, th) = compute_downscaled_dimensions(dyn_img.width(), dyn_img.height(), edge);
+            dyn_img = dyn_img.resize_exact(tw, th, FilterType::Triangle);
+        }
+        let width = dyn_img.width();
+        let height = dyn_img.height();
+        let mut cursor = Cursor::new(Vec::new());
+        if dyn_img.write_to(&mut cursor, ImageFormat::Png).is_ok() {
+            let png_bytes = cursor.into_inner();
+            if !png_bytes.is_empty() && (png_bytes.len() as u64) <= MAX_IMAGE_BYTES {
+                return Some(ClipboardPayload::Image {
+                    png_bytes,
+                    width,
+                    height,
+                });
+            }
+        }
+    }
+    None
 }
 
 fn read_clipboard_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, String)> {
-    // 1. Files take precedence when Explorer/Finder puts path lists + text representation.
+    read_clipboard_payload_with_source(ctx, None, None)
+}
+
+fn read_clipboard_payload_with_source(
+    ctx: &ClipboardContext,
+    source_app_name: Option<&str>,
+    source_app_id: Option<&str>,
+) -> Option<(ClipboardPayload, String)> {
+    let has_img = has_any_clipboard_image(ctx);
+
+    // 1. Files take precedence when Explorer/Finder or chat/screenshot apps put path lists on the clipboard.
     if ctx.has(ContentFormat::Files)
         && let Ok(files) = ctx.get_files()
         && !files.is_empty()
     {
+        // Filter out Explorer / Finder bulk file copies so moving folders doesn't pollute history.
+        if should_skip_bulk_file_copy(&files, source_app_name, source_app_id) {
+            tracing::debug!(
+                count = files.len(),
+                source = ?source_app_name,
+                "skipping bulk file manager copy"
+            );
+            return None;
+        }
+
+        // Smart single-image promotion: convert PixPin/Snipaste/ShareX screenshots (which often
+        // attach a temp PNG via CF_HDROP alongside CF_DIB/CF_DIBV5) and chat-app cached image
+        // paths (WeChat/QQ/Feishu/DingTalk/Telegram) into first-class encrypted ClipKind::Image
+        // entries with real thumbnails, cache-independent storage, direct image paste, & auto OCR.
+        if files.len() == 1
+            && let Some(path) = resolve_local_file_path(&files[0])
+            && should_promote_single_image_file(&path, has_img, source_app_name, source_app_id)
+        {
+            if let Some(image_payload) = load_safe_image_file(&path) {
+                let hash = payload_hash(&image_payload);
+                return Some((image_payload, hash));
+            }
+            if has_img && let Some(image_payload) = read_clipboard_image_payload(ctx) {
+                let hash = payload_hash(&image_payload);
+                return Some((image_payload, hash));
+            }
+        }
+
         let payload = ClipboardPayload::Files { paths: files };
         let hash = payload_hash(&payload);
         return Some((payload, hash));
@@ -355,25 +744,11 @@ fn read_clipboard_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, S
         return Some((payload, hash));
     }
 
-    // 3. Pure Image data (screenshots, copied images, canvas exports).
-    if ctx.has(ContentFormat::Image)
-        && let Ok(img) = ctx.get_image()
-        && !img.is_empty()
-        && let Ok(dyn_img) = img.get_dynamic_image()
-    {
-        let width = dyn_img.width();
-        let height = dyn_img.height();
-        let mut cursor = Cursor::new(Vec::new());
-        if dyn_img.write_to(&mut cursor, ImageFormat::Png).is_ok() {
-            let png_bytes = cursor.into_inner();
-            let payload = ClipboardPayload::Image {
-                png_bytes,
-                width,
-                height,
-            };
-            let hash = payload_hash(&payload);
-            return Some((payload, hash));
-        }
+    // 3. Pure Image data (screenshots from PixPin/Snipaste/OS, copied images, canvas exports)
+    // with native PNG / GDI CF_BITMAP fallback & OOM guardrails.
+    if has_img && let Some(payload) = read_clipboard_image_payload(ctx) {
+        let hash = payload_hash(&payload);
+        return Some((payload, hash));
     }
 
     // 4. Plain Text or HTML/RTF without plain text.
@@ -494,5 +869,129 @@ mod tests {
         );
         assert_ne!(r1, r2);
         assert!(compute_probe_fingerprint(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn detects_chat_apps_and_filters_explorer_bulk_file_copies() {
+        assert!(is_chat_app_source(Some("WeChat"), None));
+        assert!(is_chat_app_source(None, Some("Weixin.exe")));
+        assert!(is_chat_app_source(Some("QQ"), None));
+        assert!(is_chat_app_source(Some("飞书"), None));
+        assert!(is_chat_app_source(Some("DingTalk"), None));
+        assert!(is_chat_app_source(Some("Telegram Desktop"), None));
+        assert!(!is_chat_app_source(Some("explorer.exe"), None));
+
+        // PixPin / Snipaste screenshots putting a temp PNG alongside bitmap or from screenshot app
+        // must always promote to Image, whereas a plain Explorer file copy without bitmap stays Files.
+        let pixpin_tmp = Path::new("C:\\Users\\demo\\AppData\\Local\\Temp\\PixPin_2026.png");
+        let regular_png = Path::new("C:\\Projects\\banner.png");
+        assert!(should_promote_single_image_file(
+            regular_png,
+            true,
+            Some("Chrome"),
+            None
+        ));
+        assert!(should_promote_single_image_file(
+            pixpin_tmp,
+            false,
+            Some("PixPin"),
+            None
+        ));
+        assert!(should_promote_single_image_file(
+            pixpin_tmp,
+            false,
+            Some("Code"),
+            None
+        ));
+        assert!(!should_promote_single_image_file(
+            regular_png,
+            false,
+            Some("explorer.exe"),
+            None
+        ));
+        assert!(!prefer_rich_text_over_image(
+            Some("C:\\Temp\\PixPin_2026.png"),
+            Some("<img src=\"file:///C:/Temp/PixPin_2026.png\">"),
+            None
+        ));
+
+        let small_batch: Vec<String> = (0..5).map(|i| format!("C:\\a\\file_{i}.txt")).collect();
+        let bulk_batch: Vec<String> = (0..25).map(|i| format!("C:\\a\\file_{i}.txt")).collect();
+        assert!(!should_skip_bulk_file_copy(
+            &small_batch,
+            Some("explorer.exe"),
+            None
+        ));
+        assert!(should_skip_bulk_file_copy(
+            &bulk_batch,
+            Some("explorer.exe"),
+            None
+        ));
+        assert!(should_skip_bulk_file_copy(
+            &bulk_batch,
+            Some("Finder"),
+            None
+        ));
+        assert!(!should_skip_bulk_file_copy(
+            &bulk_batch,
+            Some("VSCode"),
+            None
+        ));
+    }
+
+    #[test]
+    fn enforces_pre_decode_decompression_bomb_and_downscale_guardrails() {
+        assert!(validate_image_dimensions(1920, 1080));
+        assert!(validate_image_dimensions(5000, 5000)); // exactly 25 MP, 100 MiB RGBA
+        assert!(!validate_image_dimensions(0, 100));
+        assert!(!validate_image_dimensions(6000, 5000)); // 30 MP > 25 MP
+        assert!(!validate_image_dimensions(20_000, 20_000)); // 400 MP bomb
+
+        assert_eq!(compute_downscaled_dimensions(1920, 1080, 2560), (1920, 1080));
+        assert_eq!(compute_downscaled_dimensions(5120, 2880, 2560), (2560, 1440));
+        assert_eq!(compute_downscaled_dimensions(1200, 3840, 2560), (800, 2560));
+    }
+
+    #[test]
+    fn loads_chat_jpeg_file_with_smart_downscale_to_png_payload() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx_chat_img_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let jpg_path = dir.join("chat_photo.jpg");
+
+        // Create a 3000x1500 solid JPEG (> 2560px) to verify Guardrail #3 downscale.
+        let img_buf = image::RgbImage::from_pixel(3000, 1500, image::Rgb([48, 128, 220]));
+        let saved = image::DynamicImage::ImageRgb8(img_buf).save_with_format(&jpg_path, ImageFormat::Jpeg);
+        assert!(saved.is_ok());
+
+        let payload = load_safe_image_file(&jpg_path);
+        let _ = fs::remove_file(&jpg_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(matches!(payload, Some(ClipboardPayload::Image { .. })));
+        if let Some(ClipboardPayload::Image {
+            png_bytes,
+            width,
+            height,
+        }) = payload
+        {
+            assert_eq!((width, height), (2560, 1280));
+            assert!(!png_bytes.is_empty());
+            assert!((png_bytes.len() as u64) <= MAX_IMAGE_BYTES);
+        }
+    }
+
+    #[test]
+    fn decodes_utf8_percent_encoded_file_uri_paths() {
+        let uri = "file:///C:/Users/Test/WeChat%20Files/%E5%BE%AE%E4%BF%A1%E5%9B%BE%E7%89%87.png";
+        let resolved = resolve_local_file_path(uri);
+        assert!(resolved.is_some());
+        if let Some(path) = resolved {
+            let s = path.to_string_lossy();
+            assert!(s.contains("WeChat Files"));
+            assert!(s.ends_with("微信图片.png"));
+        }
     }
 }

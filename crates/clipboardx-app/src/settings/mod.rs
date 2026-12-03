@@ -5,8 +5,8 @@ use std::time::Duration;
 use clipboardx_core::detect_default_ditto_db_path;
 use clipboardx_model::{
     AppConfig, CapsuleExpandTrigger, ClipboardPayload, HotkeyTriggerMode, LayoutSpec, Locale,
-    PasteActionMode, PlatformBridge, RgbHex, SettingsTab, ThemeId, ThemeMode, UpdateChannel,
-    VaultUnlockPolicy, WindowBlurBehavior, WindowPopupPosition,
+    PasteActionMode, PlatformBridge, RgbHex, SettingsTab, ThemeId, ThemeMode, VaultUnlockPolicy,
+    WindowBlurBehavior, WindowPopupPosition,
 };
 use clipboardx_ocr::InstalledOcrPlugin;
 use clipboardx_platform::{
@@ -23,15 +23,15 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::icons::{AppIcon, app_icon, brand_app_icon, input_shield, was_blind_drag_consumed};
-use crate::state::{AppRuntime, HotkeySlot, OcrDownloadStatus, StorageBreakdown, UpdateStatus};
+use crate::state::{AppRuntime, HotkeySlot, OcrDownloadStatus, StorageBreakdown};
 use crate::theme::{
     ThemePalette, hex_to_hsla, mono_font_family, parse_hex_str_hsla, sync_component_theme,
     ui_font_family, ui_weight_bold,
 };
 
-const REPO_URL: &str = "https://github.com/GXSZone/ClipboardX";
-const ISSUES_URL: &str = "https://github.com/GXSZone/ClipboardX/issues";
-const NOTICES_URL: &str = "https://github.com/GXSZone/ClipboardX/blob/main/LICENSE-MIT";
+const REPO_URL: &str = "https://github.com/RichardQt/ClipboardX";
+const ISSUES_URL: &str = "https://github.com/RichardQt/ClipboardX/issues";
+const NOTICES_URL: &str = "https://github.com/RichardQt/ClipboardX/blob/main/LICENSE-MIT";
 
 const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
 const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000, 0];
@@ -91,7 +91,6 @@ pub struct SettingsView {
     ditto_importing: bool,
     cached_ocr_plugins: Vec<InstalledOcrPlugin>,
     cached_session_diag: DesktopSessionDiagnostics,
-    cached_writable_dir: bool,
     surface_hex_input: Entity<InputState>,
     accent_hex_input: Entity<InputState>,
     custom_color_error: Option<String>,
@@ -195,7 +194,6 @@ impl SettingsView {
             });
 
         let cached_session_diag = runtime.session_diagnostics();
-        let cached_writable_dir = runtime.can_self_update();
 
         Self {
             runtime,
@@ -224,7 +222,6 @@ impl SettingsView {
             ditto_importing: false,
             cached_ocr_plugins: Vec::new(),
             cached_session_diag,
-            cached_writable_dir,
             surface_hex_input,
             accent_hex_input,
             custom_color_error: None,
@@ -278,11 +275,6 @@ impl SettingsView {
 
     pub fn focus_self(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus_handle, cx);
-    }
-
-    /// Refreshes disk/DB metrics for the currently active tab outside VSync animation frames.
-    pub fn refresh_active_tab_metrics(&mut self) {
-        self.refresh_tab_metrics(self.active_tab);
     }
 
     /// Switches the settings center to `tab`, clearing any transient inline form state.
@@ -850,7 +842,7 @@ impl Render for SettingsView {
             ),
             SettingsTab::AboutUpdates => (
                 t!("settings.about.title").to_string(),
-                self.render_about_updates(&cfg, &palette, cx),
+                self.render_about_updates(&palette),
             ),
         };
 
@@ -902,8 +894,6 @@ impl Render for SettingsView {
                     )
                     .children(SettingsTab::ALL.iter().copied().map(|tab| {
                         let active = self.active_tab == tab;
-                        let show_new_badge = tab == SettingsTab::AboutUpdates
-                            && self.runtime.update_status().has_actionable_update();
                         div()
                             .id(SharedString::from(format!(
                                 "settings-nav-{}",
@@ -918,7 +908,13 @@ impl Render for SettingsView {
                             } else {
                                 gpui_kit::transparent_black()
                             })
-                            .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                            .hover(|s| {
+                                s.bg(if active {
+                                    palette.bg_selected_hover()
+                                } else {
+                                    palette.bg_hover
+                                })
+                            })
                             .px(px(10.0))
                             .flex()
                             .items_center()
@@ -942,22 +938,6 @@ impl Render for SettingsView {
                                 }
                             }))
                             .child(t!(tab.i18n_key()).to_string())
-                            .when(show_new_badge, |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(99.0))
-                                        .bg(palette.accent_green_soft)
-                                        .font_family(mono_font_family())
-                                        .text_size(px(8.0))
-                                        .line_height(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(palette.accent_green)
-                                        .child(t!("settings.about.nav_new_badge").to_string()),
-                                )
-                            })
                     }))
                     .child(div().id("settings-nav-drag-spacer").flex_1().w_full())
                     .child(
@@ -1235,7 +1215,13 @@ impl SettingsView {
                         } else {
                             palette.bg_window
                         })
-                        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                        .hover(|s| {
+                            s.bg(if active {
+                                palette.bg_selected_hover()
+                            } else {
+                                palette.bg_hover
+                            })
+                        })
                         .px(px(10.0))
                         .py(px(8.0))
                         .flex()
@@ -1471,7 +1457,13 @@ impl SettingsView {
                                             } else {
                                                 palette.bg_elevated
                                             })
-                                            .hover(|s| if sel { s } else { s.bg(palette.bg_hover) })
+                                            .hover(|s| {
+                                                s.bg(if sel {
+                                                    palette.accent_blue_soft_hover()
+                                                } else {
+                                                    palette.bg_hover
+                                                })
+                                            })
                                             .font_family(mono_font_family())
                                             .text_size(px(10.0))
                                             .line_height(px(13.0))
@@ -1753,7 +1745,13 @@ impl SettingsView {
                                     } else {
                                         palette.bg_elevated
                                     })
-                                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                                    .hover(|s| {
+                                        s.bg(if active {
+                                            palette.accent_blue_soft_hover()
+                                        } else {
+                                            palette.bg_hover
+                                        })
+                                    })
                                     .font_family(mono_font_family())
                                     .text_size(px(10.5))
                                     .line_height(px(14.0))
@@ -2041,7 +2039,7 @@ impl SettingsView {
                                     .py(px(4.0))
                                     .rounded(px(6.0))
                                     .bg(palette.accent_blue_soft)
-                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .hover(|s| s.bg(palette.accent_blue_soft_hover()))
                                     .text_size(px(10.0))
                                     .line_height(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
@@ -2113,7 +2111,13 @@ impl SettingsView {
                             } else {
                                 palette.bg_elevated
                             })
-                            .hover(|s| s.bg(palette.bg_hover))
+                            .hover(|s| {
+                                s.bg(if is_default {
+                                    palette.accent_blue_soft_hover()
+                                } else {
+                                    palette.bg_hover
+                                })
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2159,7 +2163,13 @@ impl SettingsView {
                             } else {
                                 palette.bg_elevated
                             })
-                            .hover(|s| s.bg(palette.bg_hover))
+                            .hover(|s| {
+                                s.bg(if selected {
+                                    palette.accent_blue_soft_hover()
+                                } else {
+                                    palette.bg_hover
+                                })
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -3620,391 +3630,16 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Renders About Open Source and signed update verification settings.
-    fn render_about_updates(
-        &self,
-        cfg: &AppConfig,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let rt_upd = Rc::clone(&self.runtime);
-        let rt_chan = Rc::clone(&self.runtime);
-        let rt_check = Rc::clone(&self.runtime);
+    /// Renders About Open Source information (offline-only, no update prompts).
+    fn render_about_updates(&self, palette: &ThemePalette) -> AnyElement {
         let diag = &self.cached_session_diag;
-        let update_state = self.runtime.update_status();
-        let writable_dir = self.cached_writable_dir;
 
         let env_warning = match diag.kind {
             DesktopSessionKind::LinuxWayland => Some(t!("settings.about.wayland_hint").to_string()),
             DesktopSessionKind::MacOs if !diag.accessibility_granted => {
                 Some(t!("settings.about.macos_ax_warn").to_string())
             }
-            _ if !writable_dir => Some(t!("settings.about.readonly_install_hint").to_string()),
             _ => None,
-        };
-
-        let active_release_info = update_state.release_info().cloned();
-        let has_actionable_update = update_state.has_actionable_update();
-
-        let (banner_bg, dot_fg, banner_text) = match &update_state {
-            UpdateStatus::Available(info) => (
-                palette.accent_green_soft,
-                palette.accent_green,
-                t!("settings.about.available_msg", version = info.version).to_string(),
-            ),
-            UpdateStatus::ReadyToRestart { info, .. } => (
-                palette.accent_blue_soft,
-                palette.accent_blue,
-                t!("settings.about.ready_msg", version = info.version).to_string(),
-            ),
-            UpdateStatus::AppliedPendingRelaunch(_) => (
-                palette.accent_green_soft,
-                palette.accent_green,
-                t!("settings.about.restarted_msg").to_string(),
-            ),
-            UpdateStatus::UpToDate => (
-                palette.accent_green_soft,
-                palette.accent_green,
-                t!(
-                    "settings.about.up_to_date",
-                    version = env!("CARGO_PKG_VERSION")
-                )
-                .to_string(),
-            ),
-            UpdateStatus::Checking => (
-                palette.bg_window,
-                palette.accent_blue,
-                t!("settings.about.checking").to_string(),
-            ),
-            UpdateStatus::Downloading(_) => (
-                palette.accent_blue_soft,
-                palette.accent_blue,
-                t!("settings.about.downloading").to_string(),
-            ),
-            UpdateStatus::Error(msg) => (palette.bg_window, palette.accent_red, msg.clone()),
-            UpdateStatus::Idle => (
-                palette.accent_green_soft,
-                palette.accent_green,
-                env_warning.unwrap_or_else(|| t!("settings.about.idle_title").to_string()),
-            ),
-        };
-
-        let is_checking = matches!(update_state, UpdateStatus::Checking);
-        let is_downloading = matches!(update_state, UpdateStatus::Downloading(_));
-        let is_ready = matches!(update_state, UpdateStatus::ReadyToRestart { .. });
-        let on_close_later = Rc::clone(&self.on_close);
-
-        let update_section: AnyElement = if let Some(info) = active_release_info.clone() {
-            let published_date = info.published_date().to_owned();
-            let release_url = info.release_url.clone();
-            let note_items = info.note_items();
-            let rt_ignore = Rc::clone(&self.runtime);
-            let rt_dl = Rc::clone(&self.runtime);
-            let rt_apply = Rc::clone(&self.runtime);
-            let ignore_ver = info.version.clone();
-            let dl_info = info.clone();
-
-            div()
-                .w_full()
-                .rounded(px(9.0))
-                .bg(palette.bg_window)
-                .px(px(12.0))
-                .py(px(10.0))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                // Status header strip
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(px(7.0))
-                        .bg(banner_bg)
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .size(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(999.0))
-                                        .bg(dot_fg),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(10.5))
-                                        .line_height(px(14.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(dot_fg)
-                                        .child(banner_text),
-                                ),
-                        )
-                        .when(!published_date.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(9.5))
-                                    .line_height(px(13.0))
-                                    .text_color(palette.text_muted)
-                                    .child(published_date),
-                            )
-                        }),
-                )
-                // Nested changelog well (`bg/code`)
-                .child(
-                    div()
-                        .id("about-changelog-well")
-                        .w_full()
-                        .max_h(px(146.0))
-                        .overflow_y_scroll()
-                        .rounded(px(8.0))
-                        .bg(palette.bg_code)
-                        .px(px(10.0))
-                        .py(px(9.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette.text_secondary)
-                                .child(t!("settings.about.whats_new").to_string()),
-                        )
-                        .children(if note_items.is_empty() {
-                            vec![
-                                div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(15.0))
-                                    .text_color(palette.text_secondary)
-                                    .child(t!("settings.about.no_notes_fallback").to_string())
-                                    .into_any_element(),
-                            ]
-                        } else {
-                            note_items
-                                .into_iter()
-                                .map(|line| {
-                                    let split = line
-                                        .split_once('：')
-                                        .map(|(h, d)| (format!("{h}："), d.trim().to_owned()))
-                                        .or_else(|| {
-                                            line.split_once(": ").map(|(h, d)| {
-                                                (format!("{h}: "), d.trim().to_owned())
-                                            })
-                                        });
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_start()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div().pt(px(5.0)).flex_shrink_0().child(
-                                                div()
-                                                    .size(px(4.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(palette.accent_green),
-                                            ),
-                                        )
-                                        .child(match split {
-                                            Some((head, body)) if !body.is_empty() => div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(1.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.0))
-                                                        .line_height(px(14.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(palette.text_primary)
-                                                        .child(head),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.0))
-                                                        .line_height(px(14.5))
-                                                        .text_color(palette.text_secondary)
-                                                        .child(body),
-                                                )
-                                                .into_any_element(),
-                                            _ => div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(10.0))
-                                                .line_height(px(15.0))
-                                                .text_color(palette.text_secondary)
-                                                .child(line)
-                                                .into_any_element(),
-                                        })
-                                        .into_any_element()
-                                })
-                                .collect()
-                        }),
-                )
-                // Action footer row
-                .child(
-                    div()
-                        .w_full()
-                        .pt(px(2.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .id("about-open-release-url")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(10.0))
-                                .line_height(px(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_muted)
-                                .hover(|s| s.text_color(palette.text_primary))
-                                .on_click(move |_, _, _| {
-                                    if !was_blind_drag_consumed() {
-                                        let _ = open_external_url(&release_url);
-                                    }
-                                })
-                                .child(t!("settings.about.view_github_release").to_string())
-                                .child(app_icon(AppIcon::External, 9.5, palette.text_muted)),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .when(!is_downloading, |row| {
-                                    row.child(
-                                        div()
-                                            .id("about-update-secondary-btn")
-                                            .cursor_pointer()
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(6.0))
-                                            .bg(palette.bg_elevated)
-                                            .hover(|s| s.bg(palette.bg_hover))
-                                            .text_size(px(10.5))
-                                            .line_height(px(14.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.text_secondary)
-                                            .on_click(cx.listener(move |_, _, win, cx| {
-                                                if !was_blind_drag_consumed() {
-                                                    if is_ready {
-                                                        on_close_later(win, cx);
-                                                    } else {
-                                                        rt_ignore
-                                                            .ignore_update_version(&ignore_ver);
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            }))
-                                            .child(if is_ready {
-                                                t!("settings.about.restart_later").to_string()
-                                            } else {
-                                                t!("settings.about.ignore_version").to_string()
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id("about-update-primary-btn")
-                                        .when(!is_downloading, |el| el.cursor_pointer())
-                                        .px(px(12.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .bg(if is_downloading {
-                                            palette.bg_selected
-                                        } else if is_ready {
-                                            palette.accent_blue
-                                        } else {
-                                            palette.accent_green
-                                        })
-                                        .text_size(px(10.5))
-                                        .line_height(px(14.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(if is_downloading {
-                                            palette.accent_blue
-                                        } else {
-                                            palette.accent_on_primary
-                                        })
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            if !is_downloading && !was_blind_drag_consumed() {
-                                                if is_ready {
-                                                    if let Ok(true) = rt_apply.apply_staged_update()
-                                                    {
-                                                        cx.quit();
-                                                    }
-                                                } else {
-                                                    rt_dl.download_update_async(dl_info.clone());
-                                                }
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(if is_downloading {
-                                            t!("settings.ocr.connecting_btn").to_string()
-                                        } else if is_ready {
-                                            t!("settings.about.restart_install").to_string()
-                                        } else {
-                                            t!("settings.about.download_btn").to_string()
-                                        }),
-                                ),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .rounded(px(9.0))
-                .bg(banner_bg)
-                .px(px(12.0))
-                .py(px(9.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .flex_shrink_0()
-                                .rounded(px(999.0))
-                                .bg(dot_fg),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(dot_fg)
-                                .child(banner_text),
-                        ),
-                )
-                .into_any_element()
         };
 
         div()
@@ -4056,41 +3691,11 @@ impl SettingsView {
                                                     .text_size(px(10.5))
                                                     .line_height(px(14.0))
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if has_actionable_update {
-                                                        palette.text_muted
-                                                    } else {
-                                                        palette.accent_blue
-                                                    })
+                                                    .text_color(palette.accent_blue)
                                                     .child(format!(
                                                         "v{}",
                                                         env!("CARGO_PKG_VERSION")
                                                     )),
-                                            )
-                                            .when_some(
-                                                active_release_info.as_ref(),
-                                                |row, info| {
-                                                    row.child(
-                                                        div()
-                                                            .text_size(px(10.0))
-                                                            .line_height(px(14.0))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(palette.accent_green)
-                                                            .child("→"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(5.0))
-                                                            .bg(palette.accent_green_soft)
-                                                            .font_family(mono_font_family())
-                                                            .text_size(px(10.0))
-                                                            .line_height(px(13.0))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(palette.accent_green)
-                                                            .child(format!("v{}", info.version)),
-                                                    )
-                                                },
                                             ),
                                     )
                                     .child(
@@ -4102,143 +3707,39 @@ impl SettingsView {
                                             .child(t!("settings.about.tagline").to_string()),
                                     ),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id("about-check-update-btn")
-                            .when(!is_checking, |el| el.cursor_pointer())
-                            .flex_shrink_0()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .bg(if is_checking {
-                                palette.bg_selected
-                            } else if has_actionable_update {
-                                palette.bg_elevated
-                            } else {
-                                palette.accent_blue
-                            })
-                            .hover(|s| {
-                                if has_actionable_update && !is_checking {
-                                    s.bg(palette.bg_hover)
-                                } else {
-                                    s
-                                }
-                            })
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_checking {
-                                palette.accent_blue
-                            } else if has_actionable_update {
-                                palette.text_secondary
-                            } else {
-                                palette.accent_on_primary
-                            })
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if !is_checking && !was_blind_drag_consumed() {
-                                    rt_check.check_updates_manual();
-                                    cx.notify();
-                                }
-                            }))
-                            .child(if is_checking {
-                                t!("settings.ocr.connecting_btn").to_string()
-                            } else if has_actionable_update {
-                                t!("settings.about.recheck_btn").to_string()
-                            } else {
-                                t!("settings.about.check_now").to_string()
-                            }),
                     ),
             )
-            // Update status / changelog detail card
-            .child(update_section)
-            // Update channel + silent switch
-            .child(
-                soft_group(10.0, 14.0, 10.0, palette)
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .line_height(px(16.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .child(t!("settings.about.channel").to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .line_height(px(14.0))
-                                            .text_color(palette.text_muted)
-                                            .truncate()
-                                            .child(t!("settings.about.channel_sub").to_string()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(116.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(8.0))
-                                    .bg(palette.bg_surface)
-                                    .p(px(3.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .child(channel_pill(
-                                        "chan-stable",
-                                        "Stable",
-                                        cfg.update_channel == UpdateChannel::Stable,
-                                        palette,
-                                        cx.listener({
-                                            let rt = Rc::clone(&rt_chan);
-                                            move |_, _, _, cx| {
-                                                rt.update_config(|c| {
-                                                    c.update_channel = UpdateChannel::Stable
-                                                });
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ))
-                                    .child(channel_pill(
-                                        "chan-beta",
-                                        "Beta",
-                                        cfg.update_channel == UpdateChannel::Beta,
-                                        palette,
-                                        cx.listener(move |_, _, _, cx| {
-                                            rt_chan.update_config(|c| {
-                                                c.update_channel = UpdateChannel::Beta
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(clean_toggle_row(
-                        "toggle-bg-update",
-                        &t!("settings.about.bg_update"),
-                        "关闭后进入 100% 纯断网离线模式",
-                        cfg.background_auto_update,
-                        palette,
-                        cx.listener(move |_, _, _, cx| {
-                            rt_upd.update_config(|c| {
-                                c.background_auto_update = !c.background_auto_update
-                            });
-                            cx.notify();
-                        }),
-                    )),
-            )
+            // Optional platform session notice
+            .when_some(env_warning, |el, msg| {
+                el.child(
+                    div()
+                        .w_full()
+                        .rounded(px(9.0))
+                        .bg(palette.accent_green_soft)
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .flex_shrink_0()
+                                .rounded(px(999.0))
+                                .bg(palette.accent_green),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_green)
+                                .child(msg),
+                        ),
+                )
+            })
             // Open source footer
             .child(section_header(
                 &format!(
@@ -4446,7 +3947,13 @@ fn clean_segment_bar(
                         } else {
                             gpui_kit::transparent_black()
                         })
-                        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                        .hover(|s| {
+                            s.bg(if active {
+                                palette.bg_selected_hover()
+                            } else {
+                                palette.bg_hover
+                            })
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -4470,50 +3977,6 @@ fn clean_segment_bar(
                         .child(label)
                 }),
         )
-        .into_any_element()
-}
-
-fn channel_pill(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    palette: &ThemePalette,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .flex_1()
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .bg(if active {
-            palette.bg_selected
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family(mono_font_family())
-        .text_size(px(10.0))
-        .line_height(px(13.0))
-        .font_weight(if active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(if active {
-            palette.accent_blue
-        } else {
-            palette.text_secondary
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(label)
         .into_any_element()
 }
 
@@ -4665,7 +4128,13 @@ fn theme_preview_card(
         } else {
             palette.bg_code
         })
-        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+        .hover(|s| {
+            s.bg(if active {
+                palette.bg_selected_hover()
+            } else {
+                palette.bg_hover
+            })
+        })
         .px(px(12.0))
         .py(px(10.0))
         .on_click(move |ev, win, cx| {
@@ -4758,7 +4227,13 @@ fn policy_option_card(
         } else {
             palette.bg_window
         })
-        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+        .hover(|s| {
+            s.bg(if active {
+                palette.bg_selected_hover()
+            } else {
+                palette.bg_hover
+            })
+        })
         .px(px(10.0))
         .py(px(9.0))
         .on_click(move |ev, win, cx| {

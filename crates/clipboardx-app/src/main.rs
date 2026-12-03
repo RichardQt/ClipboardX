@@ -3,6 +3,7 @@
 
 mod history;
 mod icons;
+mod selectable_text;
 mod settings;
 mod shell;
 mod state;

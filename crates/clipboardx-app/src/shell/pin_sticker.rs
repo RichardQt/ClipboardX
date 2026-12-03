@@ -1,17 +1,21 @@
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clipboardx_model::{ClipItem, ClipKind, ClipboardPayload, PlatformBridge, SmartSubtype};
+use clipboardx_model::{ClipItem, ClipKind, SmartSubtype};
+#[cfg(target_os = "windows")]
+use clipboardx_platform::begin_pin_sticker_drag;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, FocusHandle, Focusable, FontWeight, Image, ImageSource, KeyDownEvent,
-    MouseButton, MouseDownEvent, ObjectFit, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
-    StyledText, Window, div, img, px, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, SharedString, Window, div, img, px, size,
 };
 use rust_i18n::t;
 
 use crate::history::preview::{PreparedPreview, compute_color_formats, tokens_to_highlights};
+use crate::selectable_text::{TextSelectionState, selectable_text_element};
 use crate::shell::WINDOW_SHADOW_MARGIN;
 use crate::state::AppRuntime;
 use crate::theme::{
@@ -139,6 +143,9 @@ pub struct PinStickerView {
     opacity: f32,
     hovered: bool,
     copied_feedback: Option<(String, Instant)>,
+    native_hwnd: isize,
+    drag_press_pos: Option<Point<Pixels>>,
+    text_selection: Rc<RefCell<TextSelectionState>>,
 }
 
 impl Focusable for PinStickerView {
@@ -171,7 +178,14 @@ impl PinStickerView {
             opacity: initial_opacity,
             hovered: false,
             copied_feedback: None,
+            native_hwnd: 0,
+            drag_press_pos: None,
+            text_selection: Rc::new(RefCell::new(TextSelectionState::default())),
         }
+    }
+
+    pub fn set_native_hwnd(&mut self, raw_hwnd: isize) {
+        self.native_hwnd = raw_hwnd;
     }
 
     pub fn sync_theme(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
@@ -232,8 +246,7 @@ impl PinStickerView {
     }
 
     fn copy_plain_snippet(&mut self, text: String, cx: &mut Context<'_, Self>) {
-        let payload = ClipboardPayload::Text { plain: text };
-        if PlatformBridge::write_clipboard(self.runtime.platform.as_ref(), &payload).is_ok() {
+        if self.runtime.copy_text_silently(text) {
             self.set_copied_toast(t!("pin.copied").to_string(), cx);
         }
     }
@@ -251,7 +264,12 @@ impl PinStickerView {
                 cx.stop_propagation();
             }
             "c" if ev.keystroke.modifiers.secondary(cx) => {
-                self.copy_primary_content(cx);
+                let selected = self.text_selection.borrow().selected_text();
+                if let Some(selected) = selected {
+                    self.copy_plain_snippet(selected, cx);
+                } else {
+                    self.copy_primary_content(cx);
+                }
                 cx.stop_propagation();
             }
             "0" if ev.keystroke.modifiers.secondary(cx) => {
@@ -312,11 +330,51 @@ impl PinStickerView {
         cx: &mut Context<'_, Self>,
     ) {
         if ev.click_count >= 2 && self.runtime.snapshot_config().pin_double_click_close {
+            self.drag_press_pos = None;
             self.close_self(window, cx);
             cx.stop_propagation();
             return;
         }
-        window.start_window_move();
+        self.drag_press_pos = Some(ev.position);
+    }
+
+    fn handle_card_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.drag_press_pos = None;
+            return;
+        }
+        let Some(start) = self.drag_press_pos else {
+            return;
+        };
+        let dx = f32::from(ev.position.x - start.x);
+        let dy = f32::from(ev.position.y - start.y);
+        if dx * dx + dy * dy < 9.0 {
+            return;
+        }
+        self.drag_press_pos = None;
+        #[cfg(target_os = "windows")]
+        {
+            let _ = window;
+            begin_pin_sticker_drag(self.native_hwnd);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            window.start_window_move();
+        }
+    }
+
+    fn handle_card_mouse_up(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) {
+        self.drag_press_pos = None;
     }
 
     fn render_image_sticker(
@@ -639,6 +697,13 @@ impl PinStickerView {
         let opacity_pct = (self.opacity * 100.0).round() as u32;
         let toast = self.copied_feedback.as_ref().map(|(m, _)| m.clone());
 
+        let weak_sel = cx.weak_entity();
+        let on_sel_change: crate::selectable_text::SelectionChangeCallback =
+            Rc::new(move |_win, cx| {
+                let _ = weak_sel.update(cx, |_, cx| cx.notify());
+            });
+        let selected_text = self.text_selection.borrow().selected_text();
+
         let body_el: AnyElement = if summary.kind == ClipKind::Files {
             div()
                 .flex()
@@ -672,9 +737,14 @@ impl PinStickerView {
                 .text_size(px(font_px))
                 .line_height(px(line_px))
                 .text_color(palette.text_primary)
-                .child(
-                    StyledText::new(self.payload.prepared.code_visible.clone()).with_highlights(hl),
-                )
+                .child(selectable_text_element(
+                    "pin-sel-code",
+                    self.payload.prepared.code_visible.clone(),
+                    hl,
+                    Rc::clone(&self.text_selection),
+                    palette.is_dark,
+                    on_sel_change,
+                ))
                 .into_any_element()
         } else {
             let text = if self.payload.item.full_text.is_empty() {
@@ -691,7 +761,14 @@ impl PinStickerView {
                 .text_size(px(font_px))
                 .line_height(px(line_px))
                 .text_color(palette.text_primary)
-                .child(text)
+                .child(selectable_text_element(
+                    "pin-sel-plain",
+                    text,
+                    Vec::new(),
+                    Rc::clone(&self.text_selection),
+                    palette.is_dark,
+                    on_sel_change,
+                ))
                 .into_any_element()
         };
 
@@ -748,6 +825,25 @@ impl PinStickerView {
                             .flex_shrink_0()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
+                            })
+                            .when_some(selected_text, |el, sel_str| {
+                                el.child(
+                                    div()
+                                        .id("pin-note-copy-sel")
+                                        .cursor_pointer()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(palette.accent_blue)
+                                        .text_size(px(9.5))
+                                        .line_height(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(gpui_kit::white())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.copy_plain_snippet(sel_str.clone(), cx);
+                                        }))
+                                        .child(t!("preview.copy_selection").to_string()),
+                                )
                             })
                             .child(
                                 div()
@@ -871,6 +967,8 @@ impl Render for PinStickerView {
                         }
                     }))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_card_mouse_down))
+                    .on_mouse_move(cx.listener(Self::handle_card_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_card_mouse_up))
                     .on_scroll(cx.listener(Self::handle_scroll_wheel))
                     .child(card),
             )

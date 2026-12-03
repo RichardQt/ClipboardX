@@ -64,6 +64,7 @@ preview:
   alias_placeholder: "Press F2 / Ctrl+M to add alias note..."
   alias_save: "Save"
   copy: "Copy"
+  copy_selection: "Copy Selection"
   copied: "Copied"
   edit: "Edit"
   delete: "Delete"

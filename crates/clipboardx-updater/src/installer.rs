@@ -332,7 +332,7 @@ mod tests {
         let info = UpdateReleaseInfo {
             version: "0.2.0".to_owned(),
             published_at: "2026-12-03T00:00:00Z".to_owned(),
-            release_url: "https://github.com/GXSZone/ClipboardX/releases/tag/v0.2.0".to_owned(),
+            release_url: "https://github.com/RichardQt/ClipboardX/releases/tag/v0.2.0".to_owned(),
             notes: "Test release".to_owned(),
             download_url: "https://example.com/release.zip".to_owned(),
             sha256_hex: sha,

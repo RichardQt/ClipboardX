@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -10,11 +11,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, FontWeight, HighlightStyle, Image, ImageSource, IntoElement, ObjectFit,
-    SharedString, StyledText, Window, div, img, px,
+    SharedString, Window, div, img, px,
 };
 use rust_i18n::t;
 
 use crate::icons::kit_icon;
+use crate::selectable_text::{
+    SelectionChangeCallback, TextSelectionState, selectable_text_element,
+};
 use crate::theme::{
     ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla, ui_weight_bold,
 };
@@ -42,6 +46,8 @@ pub struct PreviewCallbacks {
     pub on_edit_group: WindowAction,
     pub on_edit_content: WindowAction,
     pub on_delete: Rc<dyn Fn(ClipItemId)>,
+    pub text_selection: Rc<RefCell<TextSelectionState>>,
+    pub on_selection_change: SelectionChangeCallback,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,9 +412,7 @@ fn render_main_section(
                 &callbacks.on_copy_snippet,
                 &callbacks.on_open_url,
             ),
-            SmartSubtype::Jwt => {
-                render_jwt_main(prep, copied_badge, palette, &callbacks.on_copy_snippet)
-            }
+            SmartSubtype::Jwt => render_jwt_main(prep, copied_badge, palette, callbacks),
             SmartSubtype::Timestamp => render_timestamp_main(
                 item,
                 prep,
@@ -416,15 +420,11 @@ fn render_main_section(
                 palette,
                 &callbacks.on_copy_snippet,
             ),
-            SmartSubtype::Base64 => render_base64_main(
-                prep,
-                image_preview,
-                copied_badge,
-                palette,
-                &callbacks.on_copy_snippet,
-            ),
+            SmartSubtype::Base64 => {
+                render_base64_main(prep, image_preview, copied_badge, palette, callbacks)
+            }
             SmartSubtype::Json | SmartSubtype::Code => {
-                render_code_main(item, prep, ui_scale, palette)
+                render_code_main(item, prep, ui_scale, palette, callbacks)
             }
             SmartSubtype::Plain => render_plain_text_main(
                 item,
@@ -618,13 +618,13 @@ fn render_jwt_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
     palette: &ThemePalette,
-    on_copy_snippet: &SnippetCopyAction,
+    callbacks: &PreviewCallbacks,
 ) -> AnyElement {
     let Some(decoded) = prep.jwt_parts.as_ref() else {
         return div().into_any_element();
     };
     let copy_payload = decoded.payload.clone();
-    let cb = Rc::clone(on_copy_snippet);
+    let cb = Rc::clone(&callbacks.on_copy_snippet);
     let json_copied = copied_badge == Some("jwt-copy-json");
 
     let status_pill = match decoded.is_expired {
@@ -764,7 +764,14 @@ fn render_jwt_main(
                         .line_height(px(14.0))
                         .text_color(palette.text_primary)
                         .truncate()
-                        .child(StyledText::new(header_compact).with_highlights(header_hl)),
+                        .child(selectable_text_element(
+                            "preview-sel-jwt-hdr",
+                            header_compact,
+                            header_hl,
+                            Rc::clone(&callbacks.text_selection),
+                            palette.is_dark,
+                            Rc::clone(&callbacks.on_selection_change),
+                        )),
                 ),
         )
         .child(
@@ -799,7 +806,14 @@ fn render_jwt_main(
                         .text_size(px(11.0))
                         .line_height(px(14.0))
                         .text_color(palette.text_primary)
-                        .child(StyledText::new(payload_vis).with_highlights(payload_hl)),
+                        .child(selectable_text_element(
+                            "preview-sel-jwt-pay",
+                            payload_vis,
+                            payload_hl,
+                            Rc::clone(&callbacks.text_selection),
+                            palette.is_dark,
+                            Rc::clone(&callbacks.on_selection_change),
+                        )),
                 ),
         )
         .child(
@@ -1089,11 +1103,22 @@ fn render_image_main(
                             palette.text_muted
                         })
                         .child(if has_ocr {
-                            ocr_text
+                            selectable_text_element(
+                                "preview-sel-ocr",
+                                ocr_text,
+                                Vec::new(),
+                                Rc::clone(&callbacks.text_selection),
+                                palette.is_dark,
+                                Rc::clone(&callbacks.on_selection_change),
+                            )
                         } else if ocr_running {
-                            t!("preview.ocr_running").to_string()
+                            div()
+                                .child(t!("preview.ocr_running").to_string())
+                                .into_any_element()
                         } else {
-                            t!("preview.ocr_empty").to_string()
+                            div()
+                                .child(t!("preview.ocr_empty").to_string())
+                                .into_any_element()
                         }),
                 ),
         )
@@ -1524,7 +1549,7 @@ fn render_base64_main(
     inline_image: Option<Arc<Image>>,
     copied_badge: Option<&str>,
     palette: &ThemePalette,
-    on_copy_snippet: &SnippetCopyAction,
+    callbacks: &PreviewCallbacks,
 ) -> AnyElement {
     if let Some(decoded_img) = inline_image {
         return div()
@@ -1568,7 +1593,7 @@ fn render_base64_main(
     }
 
     let decoded_copied = copied_badge == Some("base64-copy-decoded");
-    let copy_cb = Rc::clone(on_copy_snippet);
+    let copy_cb = Rc::clone(&callbacks.on_copy_snippet);
     let full_decoded = prep.base64_decoded_full.clone();
 
     div()
@@ -1650,7 +1675,14 @@ fn render_base64_main(
                 .text_size(px(11.0))
                 .line_height(px(15.0))
                 .text_color(palette.text_primary)
-                .child(prep.base64_decoded_truncated.clone()),
+                .child(selectable_text_element(
+                    "preview-sel-b64",
+                    prep.base64_decoded_truncated.clone(),
+                    Vec::new(),
+                    Rc::clone(&callbacks.text_selection),
+                    palette.is_dark,
+                    Rc::clone(&callbacks.on_selection_change),
+                )),
         )
         .child(
             div()
@@ -1672,6 +1704,7 @@ fn render_code_main(
     prep: &PreparedPreview,
     ui_scale: f32,
     palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
 ) -> AnyElement {
     let lang = item
         .summary
@@ -1733,7 +1766,14 @@ fn render_code_main(
                         .text_size(px(spx(ui_scale, 11.0)))
                         .line_height(px(spx(ui_scale, 16.0)))
                         .text_color(palette.text_primary)
-                        .child(StyledText::new(visible).with_highlights(highlights)),
+                        .child(selectable_text_element(
+                            "preview-sel-code",
+                            visible,
+                            highlights,
+                            Rc::clone(&callbacks.text_selection),
+                            palette.is_dark,
+                            Rc::clone(&callbacks.on_selection_change),
+                        )),
                 ),
         )
         .child(
@@ -1871,13 +1911,14 @@ fn render_plain_text_main(
                 .text_size(px(spx(ui_scale, 12.0)))
                 .line_height(px(spx(ui_scale, 18.0)))
                 .text_color(palette.text_primary)
-                .child(if highlights.is_empty() {
-                    StyledText::new(body_text).into_any_element()
-                } else {
-                    StyledText::new(body_text)
-                        .with_highlights(highlights)
-                        .into_any_element()
-                }),
+                .child(selectable_text_element(
+                    "preview-sel-plain",
+                    body_text,
+                    highlights,
+                    Rc::clone(&callbacks.text_selection),
+                    palette.is_dark,
+                    Rc::clone(&callbacks.on_selection_change),
+                )),
         )
         .into_any_element()
 }
@@ -2081,6 +2122,60 @@ fn render_clean_top_meta(
         ClipKind::Files => None,
     };
 
+    let selected_text = callbacks.text_selection.borrow().selected_text();
+    let sel_copied = copied_badge == Some("preview-copy-selection");
+    let selection_copy_chip: Option<AnyElement> =
+        if selected_text.is_some() || sel_copied {
+            let cb = Rc::clone(&callbacks.on_copy_snippet);
+            let text_to_copy = selected_text.unwrap_or_default();
+            Some(
+                div()
+                    .id("preview-copy-selection")
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(if sel_copied {
+                        palette.accent_green_soft
+                    } else {
+                        palette.accent_blue_soft
+                    })
+                    .hover(|s| {
+                        if sel_copied {
+                            s
+                        } else {
+                            s.bg(palette.accent_blue_soft_hover())
+                        }
+                    })
+                    .text_size(px(9.0))
+                    .line_height(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if sel_copied {
+                        palette.accent_green
+                    } else {
+                        palette.accent_blue
+                    })
+                    .on_click(move |_, _, cx| {
+                        if !text_to_copy.is_empty() {
+                            cb(
+                                SharedString::from("preview-copy-selection"),
+                                text_to_copy.clone(),
+                                cx,
+                            );
+                        }
+                    })
+                    .child(if sel_copied {
+                        format!("{} ✓", t!("preview.copied"))
+                    } else {
+                        t!("preview.copy_selection").to_string()
+                    })
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
     div()
         .w_full()
         .flex()
@@ -2139,7 +2234,7 @@ fn render_clean_top_meta(
                             .py(px(1.5))
                             .rounded(px(4.0))
                             .bg(palette.accent_blue_soft)
-                            .hover(|s| s.bg(palette.bg_hover))
+                            .hover(|s| s.bg(palette.accent_blue_soft_hover()))
                             .text_size(px(9.0))
                             .line_height(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
@@ -2162,6 +2257,7 @@ fn render_clean_top_meta(
                         .text_color(palette.text_muted)
                         .child(format!("{time_str} · {size_metric}")),
                 )
+                .when_some(selection_copy_chip, |el, chip| el.child(chip))
                 .when_some(utility_chip, |el, chip| el.child(chip)),
         )
         .into_any_element()
@@ -2349,7 +2445,7 @@ fn render_clean_action_bar(
                         .py(px(5.0))
                         .rounded(px(7.0))
                         .bg(palette.accent_blue_soft)
-                        .hover(|s| s.bg(palette.bg_hover))
+                        .hover(|s| s.bg(palette.accent_blue_soft_hover()))
                         .text_size(px(act_font))
                         .line_height(px(act_lh))
                         .font_weight(FontWeight::MEDIUM)

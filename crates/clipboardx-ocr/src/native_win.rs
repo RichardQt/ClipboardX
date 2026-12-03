@@ -1,7 +1,39 @@
 use clipboardx_model::{OcrError, OcrOutput, OcrProvider};
-use windows::Graphics::Imaging::BitmapDecoder;
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
+    ColorManagementMode, ExifOrientationMode,
+};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+
+const MAX_WINRT_OCR_EDGE: u32 = 2560;
+const MAX_WINRT_OCR_PIXELS: u64 = 12_000_000;
+const MAX_WINRT_INPUT_PIXELS: u64 = 25_000_000;
+
+/// Computes safe WinRT OCR target dimensions so tall scrolling screenshots and oversized photos
+/// stay within `OcrEngine::MaxImageDimension()` and memory limits while preserving aspect ratio.
+fn compute_winrt_ocr_scaled_dimensions(orig_w: u32, orig_h: u32, max_edge: u32) -> (u32, u32) {
+    if orig_w == 0 || orig_h == 0 {
+        return (1, 1);
+    }
+    let edge_cap = max_edge.clamp(64, MAX_WINRT_OCR_EDGE);
+    let longest = orig_w.max(orig_h);
+    let pixels = u64::from(orig_w).saturating_mul(u64::from(orig_h));
+
+    let mut scale = 1.0_f64;
+    if longest > edge_cap {
+        scale = scale.min(f64::from(edge_cap) / f64::from(longest));
+    }
+    if pixels > MAX_WINRT_OCR_PIXELS {
+        scale = scale.min((MAX_WINRT_OCR_PIXELS as f64 / pixels as f64).sqrt());
+    }
+    if scale >= 1.0 {
+        return (orig_w, orig_h);
+    }
+    let scaled_w = ((f64::from(orig_w) * scale).round() as u32).clamp(1, edge_cap);
+    let scaled_h = ((f64::from(orig_h) * scale).round() as u32).clamp(1, edge_cap);
+    (scaled_w, scaled_h)
+}
 
 /// Native Windows 10/11 OCR engine backed by safe WinRT `Windows.Media.Ocr`.
 #[derive(Debug, Default)]
@@ -58,8 +90,51 @@ impl OcrProvider for WindowsNativeOcrProvider {
             .join()
             .map_err(|err| OcrError::Inference(format!("await BitmapDecoder failed: {err}")))?;
 
+        let orig_w = decoder
+            .PixelWidth()
+            .map_err(|err| OcrError::Inference(format!("read PixelWidth failed: {err}")))?;
+        let orig_h = decoder
+            .PixelHeight()
+            .map_err(|err| OcrError::Inference(format!("read PixelHeight failed: {err}")))?;
+        if orig_w == 0
+            || orig_h == 0
+            || u64::from(orig_w).saturating_mul(u64::from(orig_h)) > MAX_WINRT_INPUT_PIXELS
+        {
+            return Err(OcrError::Inference(format!(
+                "image dimensions {orig_w}x{orig_h} exceed OCR safety limit"
+            )));
+        }
+
+        let engine_max_dim = OcrEngine::MaxImageDimension().unwrap_or(MAX_WINRT_OCR_EDGE);
+        let (target_w, target_h) =
+            compute_winrt_ocr_scaled_dimensions(orig_w, orig_h, engine_max_dim);
+
+        let transform = BitmapTransform::new()
+            .map_err(|err| OcrError::Inference(format!("create BitmapTransform failed: {err}")))?;
+        if target_w != orig_w || target_h != orig_h {
+            transform
+                .SetInterpolationMode(BitmapInterpolationMode::Fant)
+                .map_err(|err| {
+                    OcrError::Inference(format!("set interpolation mode failed: {err}"))
+                })?;
+            transform
+                .SetScaledWidth(target_w)
+                .map_err(|err| OcrError::Inference(format!("set ScaledWidth failed: {err}")))?;
+            transform
+                .SetScaledHeight(target_h)
+                .map_err(|err| OcrError::Inference(format!("set ScaledHeight failed: {err}")))?;
+        }
+
+        // Guardrail #4: Downscale oversized/tall screenshots and apply EXIF orientation
+        // before feeding into Windows.Media.Ocr.
         let bitmap = decoder
-            .GetSoftwareBitmapAsync()
+            .GetSoftwareBitmapTransformedAsync(
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Premultiplied,
+                &transform,
+                ExifOrientationMode::RespectExifOrientation,
+                ColorManagementMode::DoNotColorManage,
+            )
             .map_err(|err| OcrError::Inference(format!("decode SoftwareBitmap failed: {err}")))?
             .join()
             .map_err(|err| OcrError::Inference(format!("await SoftwareBitmap failed: {err}")))?;
@@ -189,5 +264,23 @@ mod tests {
             "{".to_owned(),
         ];
         assert_eq!(join_ocr_words(&code), "pub fn main() {");
+    }
+
+    #[test]
+    fn scales_tall_and_oversized_images_safely_for_winrt_ocr() {
+        assert_eq!(
+            compute_winrt_ocr_scaled_dimensions(1920, 1080, 2600),
+            (1920, 1080)
+        );
+        // Tall scrolling screenshot (1080 x 10240) scales longest edge to 2560.
+        assert_eq!(
+            compute_winrt_ocr_scaled_dimensions(1080, 10240, 2600),
+            (270, 2560)
+        );
+        // Respects smaller engine cap if reported.
+        assert_eq!(
+            compute_winrt_ocr_scaled_dimensions(4000, 2000, 2000),
+            (2000, 1000)
+        );
     }
 }
