@@ -3,8 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use clipboardx_platform::{
-    begin_native_window_drag, cursor_screen_pos, move_own_window_visual_to,
-    own_window_visual_origin,
+    begin_native_window_drag, cursor_screen_pos, own_window_visual_origin,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable};
@@ -346,13 +345,13 @@ impl BlindDragTracker {
         BLIND_DRAG_SHIELDED.store(false, Ordering::Release);
     }
 
-    pub fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window) -> bool {
+    pub fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window) -> Option<(i32, i32)> {
         if ev.pressed_button != Some(MouseButton::Left) {
             self.clear();
-            return false;
+            return None;
         }
         if BLIND_DRAG_SHIELDED.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         if self.press_window_point.is_none() {
             self.press_window_point = Some(ev.position);
@@ -375,15 +374,12 @@ impl BlindDragTracker {
                 BLIND_DRAG_CONSUMED.store(true, Ordering::Release);
             }
             if self.dragging {
-                let _ = move_own_window_visual_to(start_wx + dx, start_wy + dy);
-                return true;
+                return Some((start_wx + dx, start_wy + dy));
             }
-            return false;
+            return None;
         }
 
-        let Some(origin) = self.press_window_point else {
-            return false;
-        };
+        let origin = self.press_window_point?;
         let dx = f32::from(ev.position.x - origin.x);
         let dy = f32::from(ev.position.y - origin.y);
         if dx * dx + dy * dy >= 16.0 {
@@ -391,9 +387,8 @@ impl BlindDragTracker {
             BLIND_DRAG_CONSUMED.store(true, Ordering::Release);
             begin_native_window_drag();
             window.start_window_move();
-            return true;
         }
-        false
+        None
     }
 }
 

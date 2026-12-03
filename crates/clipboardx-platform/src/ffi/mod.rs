@@ -245,7 +245,8 @@ pub fn bind_newly_created_own_window_hwnd(existing_hwnds: &[isize]) -> bool {
     }
 }
 
-/// Returns `true` when the currently focused OS foreground window belongs to this process.
+/// Returns `true` when the currently focused OS foreground window belongs to this process's
+/// primary floating clipboard panel (excluding transient popups and pinned stickers).
 pub fn is_own_process_foreground() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -254,6 +255,19 @@ pub fn is_own_process_foreground() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         false
+    }
+}
+
+/// Returns `true` when ANY window owned by this process (including the independent Settings
+/// Center window) currently holds OS foreground focus.
+pub fn is_any_own_window_foreground() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::is_any_own_window_foreground()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
     }
 }
 
@@ -981,8 +995,7 @@ mod windows_impl {
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, GetDIBits,
         GetMonitorInfoW, GetObjectW, HBITMAP, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
-        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
-        RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW, RedrawWindow, ReleaseDC,
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
     };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -1716,6 +1729,19 @@ mod windows_impl {
         }
     }
 
+    pub fn is_any_own_window_foreground() -> bool {
+        // SAFETY: `GetForegroundWindow` and `GetWindowThreadProcessId` are read-only Win32 queries.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid == std::process::id()
+        }
+    }
+
     fn resolve_own_hwnd() -> Option<HWND> {
         let raw = OWN_WINDOW_HWND.load(Ordering::Acquire);
         if raw == 0 {
@@ -2209,12 +2235,6 @@ mod windows_impl {
             let _ = SetForegroundWindow(hwnd);
             let _ = SetActiveWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
-            let _ = RedrawWindow(
-                Some(hwnd),
-                None,
-                None,
-                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
-            );
         }
     }
 
@@ -2407,12 +2427,6 @@ mod windows_impl {
             let _ = SetForegroundWindow(hwnd);
             let _ = SetActiveWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
-            let _ = RedrawWindow(
-                Some(hwnd),
-                None,
-                None,
-                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
-            );
         }
     }
 
@@ -2669,10 +2683,9 @@ mod windows_impl {
             flags |= SWP_NOZORDER;
         }
         // SAFETY: `hwnd` was validated by `IsWindow`; atomically updates outer window position and
-        // size, then forces a synchronous `WM_PAINT` draw while visible so DWM never composites an
-        // unpainted or horizontally shifted DXGI swapchain frame when anchored at the screen edge.
+        // size without altering focus or synchronously re-entering GPUI's `App` borrow.
         unsafe {
-            let ok = SetWindowPos(
+            SetWindowPos(
                 hwnd,
                 z_order,
                 phys_vis_x - shadow_pad,
@@ -2681,16 +2694,7 @@ mod windows_impl {
                 total_h,
                 flags,
             )
-            .is_ok();
-            if ok && IsWindowVisible(hwnd).as_bool() {
-                let _ = RedrawWindow(
-                    Some(hwnd),
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
-                );
-            }
-            ok
+            .is_ok()
         }
     }
 
@@ -3195,7 +3199,7 @@ mod windows_impl {
                 (base_x, base_y)
             };
 
-            let ok = SetWindowPos(
+            let _ = SetWindowPos(
                 hwnd,
                 None,
                 vis_x - shadow_pad,
@@ -3203,16 +3207,7 @@ mod windows_impl {
                 total_w,
                 total_h,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
-            )
-            .is_ok();
-            if ok && IsWindowVisible(hwnd).as_bool() {
-                let _ = RedrawWindow(
-                    Some(hwnd),
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
-                );
-            }
+            );
             Some((vis_x, vis_y))
         }
     }
@@ -3275,12 +3270,6 @@ mod windows_impl {
             let _ = SetForegroundWindow(hwnd);
             let _ = SetActiveWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
-            let _ = RedrawWindow(
-                Some(hwnd),
-                None,
-                None,
-                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
-            );
         }
     }
 

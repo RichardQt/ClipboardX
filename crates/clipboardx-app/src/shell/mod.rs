@@ -46,7 +46,7 @@ use crate::history::preview::PreparedPreview;
 use crate::history::{
     HistoryPanel, HoverPreviewRequest, HoverPreviewTarget, PanelRequest, load_data_uri_image,
 };
-use crate::icons::{BlindDragTracker, is_blind_dragging};
+use crate::icons::{BlindDragTracker, brand_capsule_mark, is_blind_dragging};
 use crate::settings::SettingsView;
 use crate::shell::capsule::{
     CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH, CAPSULE_PULSE_MS, capsule_liquid_glass_style,
@@ -1089,7 +1089,10 @@ impl AppWorkspaceView {
                 if let Some(((sx, sy), (ex, ey))) = morph.glide_window {
                     let gx = (sx as f32 + (ex - sx) as f32 * p).round() as i32;
                     let gy = (sy as f32 + (ey - sy) as f32 * p).round() as i32;
-                    let _ = move_own_window_visual_to(gx, gy);
+                    cx.spawn(async move |_, _| {
+                        let _ = move_own_window_visual_to(gx, gy);
+                    })
+                    .detach();
                 }
             } else {
                 self.shell_morph = None;
@@ -1138,6 +1141,7 @@ impl AppWorkspaceView {
                                     if !cursor_still_on_capsule {
                                         ws.hover_entered_at = None;
                                     }
+                                    ws.frame_scheduled = false;
                                     ws.schedule_animation_frame(window, cx);
                                     cx.notify();
                                 });
@@ -1398,6 +1402,23 @@ impl AppWorkspaceView {
         }
     }
 
+    /// Immediately applies the active theme palette without waiting for a hidden window's
+    /// VSync frame callback (essential when theme changes occur inside the independent Settings
+    /// window while the main panel is `SW_HIDE` or resting in `MiniCapsuleIdle`).
+    pub fn apply_theme_immediately(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let cfg = self.runtime.snapshot_config();
+        let next_sig = ThemeSignature::from_config(&cfg, window.appearance());
+        let to = ThemePalette::resolve_for_config(&cfg, window.appearance());
+        self.active_theme_sig = next_sig;
+        self.rendered_palette = to.clone();
+        self.theme_transition = None;
+        self.frame_scheduled = false;
+        sync_component_theme(&to, Some(window), cx);
+        self.history
+            .update(cx, |h, cx| h.set_animated_palette(to, cx));
+        cx.notify();
+    }
+
     /// Triggers a `280ms` VSync-driven global `ThemePalette::lerp` cross-fade.
     fn sync_theme_transition(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let cfg = self.runtime.snapshot_config();
@@ -1502,6 +1523,42 @@ impl AppWorkspaceView {
             )
         };
 
+        let animate = self.runtime.snapshot_config().smooth_collapse_animation;
+        if !animate {
+            let win_handle = window.window_handle();
+            self.hover_expanded_panel = false;
+            self.is_focused = false;
+            self.shell_morph = None;
+            self.locked_shell_rect = None;
+            self.stage = FloatingStage::MiniCapsuleIdle;
+            self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+                sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
+                let placed = target_vis_origin.is_some_and(|(tx, ty)| {
+                    apply_own_window_visual_bounds(tx, ty, phys_cap_w, phys_cap_h, Some(true))
+                });
+                if !placed {
+                    let _ = win_handle.update(cx, |_, window, _| {
+                        resize_visual_window(window, CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_HEIGHT);
+                    });
+                }
+                let cursor_still_on_capsule = is_cursor_over_own_window().unwrap_or(false);
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.is_pointer_over = cursor_still_on_capsule;
+                        ws.suppress_hover_until_leave = cursor_still_on_capsule;
+                        if !cursor_still_on_capsule {
+                            ws.hover_entered_at = None;
+                        }
+                        ws.frame_scheduled = false;
+                        cx.notify();
+                    });
+                    window.refresh();
+                });
+            }));
+            cx.notify();
+            return;
+        }
+
         self.shell_morph = Some(ShellMorphAnim {
             from_x,
             from_y,
@@ -1546,6 +1603,7 @@ impl AppWorkspaceView {
         &mut self,
         allow_expand: bool,
         from_hover: bool,
+        anchor_at_capsule: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -1675,8 +1733,10 @@ impl AppWorkspaceView {
         let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
 
         let cfg = self.runtime.snapshot_config();
-        let (target_panel_origin, from_x, from_y) = if !from_hover
-            && cfg.popup_position != WindowPopupPosition::AutoEdge
+        let teleport_to_popup_pos =
+            !anchor_at_capsule && !from_hover && cfg.popup_position != WindowPopupPosition::AutoEdge;
+        let animate_expand = cfg.smooth_collapse_animation && !teleport_to_popup_pos;
+        let (target_panel_origin, from_x, from_y) = if teleport_to_popup_pos
             && let Some((px_x, px_y)) = compute_popup_visual_origin(PopupPositionInput {
                 mode: cfg.popup_position,
                 phys_w,
@@ -1712,40 +1772,46 @@ impl AppWorkspaceView {
 
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
             // Step 1: Pre-commit FullPanel stage and exact `(from_x, from_y)` morph into memory
-            // before calling `SetWindowPos`, so the synchronous Win32 `WM_SIZE` repaint renders
-            // the capsule silhouette at the exact physical screen coordinates with 0.0px shift.
+            // before calling `SetWindowPos`, so the first painted frame at the new window size
+            // matches the capsule's exact screen coordinates with 0.0px shift.
             let _ = win_handle.update(cx, |_, _, cx| {
                 let _ = this.update(cx, |ws, cx| {
                     ws.pending_stage_transition = false;
                     ws.locked_shell_rect = None;
+                    ws.frame_scheduled = false;
                     ws.stage = FloatingStage::FullPanel;
                     if ws.history_snapshot_dirty {
                         ws.history_snapshot_dirty = false;
                         ws.history.update(cx, |h, cx| h.refresh_items(cx));
                     }
-                    ws.shell_morph = Some(ShellMorphAnim {
-                        from_x,
-                        from_y,
-                        from_w: start_w,
-                        from_h: start_h,
-                        from_r: start_r,
-                        to_x: 0.0,
-                        to_y: 0.0,
-                        to_w: target_w,
-                        to_h: target_h,
-                        to_r: LayoutSpec::WINDOW_RADIUS,
-                        inner_w: target_w,
-                        inner_h: target_h,
-                        fade_content: true,
-                        glide_window: None,
-                        completion: MorphCompletion::None,
-                        started_at: Instant::now(),
-                        duration_ms: MotionSpec::FULL_EXPAND_MS,
-                    });
+                    if animate_expand {
+                        ws.shell_morph = Some(ShellMorphAnim {
+                            from_x,
+                            from_y,
+                            from_w: start_w,
+                            from_h: start_h,
+                            from_r: start_r,
+                            to_x: 0.0,
+                            to_y: 0.0,
+                            to_w: target_w,
+                            to_h: target_h,
+                            to_r: LayoutSpec::WINDOW_RADIUS,
+                            inner_w: target_w,
+                            inner_h: target_h,
+                            fade_content: true,
+                            glide_window: None,
+                            completion: MorphCompletion::None,
+                            started_at: Instant::now(),
+                            duration_ms: MotionSpec::FULL_EXPAND_MS,
+                        });
+                    } else {
+                        ws.shell_morph = None;
+                    }
                 });
             });
 
-            // Step 2: Atomically relocate and resize the native HWND in one `SetWindowPos` call.
+            // Step 2: Atomically relocate and resize the native HWND in one `SetWindowPos` call
+            // outside GPUI's `App` borrow (no synchronous `RDW_UPDATENOW` re-entrancy).
             sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
             let placed = if let Some((px_x, px_y)) = target_panel_origin {
                 apply_own_window_visual_bounds(px_x, px_y, phys_w, phys_h, None)
@@ -1758,7 +1824,8 @@ impl AppWorkspaceView {
                 });
             }
 
-            // Step 3: Activate focus (when non-hover) and kick off VSync animation frames.
+            // Step 3: Reset animation start timestamp to post-resize `now`, activate focus (when
+            // non-hover), and immediately schedule VSync frames.
             let skip_gpui_activate = {
                 #[cfg(target_os = "windows")]
                 {
@@ -1774,6 +1841,10 @@ impl AppWorkspaceView {
                     window.activate_window();
                 }
                 let _ = this.update(cx, |ws, cx| {
+                    if let Some(morph) = ws.shell_morph.as_mut() {
+                        morph.started_at = Instant::now();
+                    }
+                    ws.frame_scheduled = false;
                     if !from_hover {
                         ws.history.update(cx, |h, cx| h.focus_search(window, cx));
                     }
@@ -1817,7 +1888,7 @@ impl AppWorkspaceView {
                         && self.capsule_expand_trigger == CapsuleExpandTrigger::Hover
                         && self.shell_morph.is_some_and(|m| m.is_closing_to_idle())
                     {
-                        self.restore_full_panel(true, true, window, cx);
+                        self.restore_full_panel(true, true, true, window, cx);
                     }
                 }
             } else {
@@ -1845,7 +1916,7 @@ impl AppWorkspaceView {
                     && now.duration_since(entered)
                         >= Duration::from_millis(MotionSpec::CAPSULE_HOVER_OPEN_MS)
                 {
-                    self.restore_full_panel(true, true, window, cx);
+                    self.restore_full_panel(true, true, true, window, cx);
                 }
             }
             FloatingStage::FullPanel => {
@@ -1872,13 +1943,18 @@ impl AppWorkspaceView {
         history_changed: bool,
         config_changed: bool,
         update_changed: bool,
+        main_hidden: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if config_changed {
             let cfg = self.runtime.snapshot_config();
             self.capsule_expand_trigger = cfg.capsule_expand_trigger;
-            self.sync_theme_transition(window, cx);
+            if main_hidden || self.stage == FloatingStage::MiniCapsuleIdle {
+                self.apply_theme_immediately(window, cx);
+            } else {
+                self.sync_theme_transition(window, cx);
+            }
             let next_scale_pct = cfg.normalized_ui_scale_percent();
             if next_scale_pct != self.active_ui_scale_percent {
                 self.active_ui_scale_percent = next_scale_pct;
@@ -1964,15 +2040,21 @@ impl Render for AppWorkspaceView {
             1.0
         };
 
-        let morph_content_opacity = match morph_sample {
+        let (morph_content_opacity, morph_capsule_mark_opacity) = match morph_sample {
             Some((m, (_, _, _, _, _, p, _))) if m.fade_content => {
                 if m.is_closing_to_idle() {
-                    (1.0 - p * 1.35).clamp(0.0, 1.0)
+                    (
+                        (1.0 - p * 2.2).clamp(0.0, 1.0),
+                        ((p - 0.55) / 0.45).clamp(0.0, 1.0),
+                    )
                 } else {
-                    (0.22 + p * 0.78).clamp(0.0, 1.0)
+                    (
+                        ((p - 0.20) / 0.80).clamp(0.0, 1.0),
+                        (1.0 - p * 3.5).clamp(0.0, 1.0),
+                    )
                 }
             }
-            _ => 1.0,
+            _ => (1.0, 0.0),
         };
 
         let capsule_pulse_strength = if self.stage == FloatingStage::MiniCapsuleIdle {
@@ -2005,11 +2087,28 @@ impl Render for AppWorkspaceView {
                 let base_content = self.history.clone().into_any_element();
                 if let Some((m, _)) = morph_sample {
                     div()
-                        .w(px(m.inner_w))
-                        .h(px(m.inner_h))
-                        .flex_shrink_0()
-                        .opacity(morph_content_opacity)
-                        .child(base_content)
+                        .relative()
+                        .size_full()
+                        .child(
+                            div()
+                                .w(px(m.inner_w))
+                                .h(px(m.inner_h))
+                                .flex_shrink_0()
+                                .opacity(morph_content_opacity)
+                                .child(base_content),
+                        )
+                        .when(morph_capsule_mark_opacity > 0.02, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(morph_capsule_mark_opacity)
+                                    .child(brand_capsule_mark(24.0, palette.is_dark)),
+                            )
+                        })
                         .into_any_element()
                 } else {
                     base_content
@@ -2057,8 +2156,13 @@ impl Render for AppWorkspaceView {
                     this.drag.on_mouse_down(ev.position);
                 }),
             )
-            .on_mouse_move(cx.listener(|this, ev, window, _| {
-                this.drag.on_mouse_move(ev, window);
+            .on_mouse_move(cx.listener(|this, ev, window, cx| {
+                if let Some((nx, ny)) = this.drag.on_mouse_move(ev, window) {
+                    cx.spawn(async move |_, _| {
+                        let _ = move_own_window_visual_to(nx, ny);
+                    })
+                    .detach();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2111,7 +2215,7 @@ impl Render for AppWorkspaceView {
                                             && ws.capsule_expand_trigger
                                                 == CapsuleExpandTrigger::Hover
                                         {
-                                            ws.restore_full_panel(true, true, window, cx);
+                                            ws.restore_full_panel(true, true, true, window, cx);
                                         }
                                     });
                                 });
@@ -2169,8 +2273,13 @@ impl Render for AppWorkspaceView {
             .size_full()
             .p(px(WINDOW_SHADOW_MARGIN))
             .bg(gpui_kit::transparent_black())
-            .on_mouse_move(cx.listener(|this, ev, window, _| {
-                this.drag.on_mouse_move(ev, window);
+            .on_mouse_move(cx.listener(|this, ev, window, cx| {
+                if let Some((nx, ny)) = this.drag.on_mouse_move(ev, window) {
+                    cx.spawn(async move |_, _| {
+                        let _ = move_own_window_visual_to(nx, ny);
+                    })
+                    .detach();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2825,13 +2934,24 @@ impl ShellController {
         let total_h = HOVER_POPUP_CANVAS_HEIGHT + pad;
 
         if let Some((handle, view)) = &self.hover_preview_window {
+            let reuse_handle = *handle;
             let view = view.clone();
             let animate_entrance = !self.hover_preview_visible;
-            let on_left = position_hover_preview_popup(placement);
+            #[cfg(target_os = "windows")]
+            let predicted_on_left = if let Some(main_rect) = own_window_visual_rect() {
+                let work_area = own_window_monitor_work_area()
+                    .or_else(primary_monitor_work_area)
+                    .unwrap_or((0, 0, 1920, 1080));
+                compute_hover_preview_physical_placement(main_rect, work_area, placement).2
+            } else {
+                true
+            };
+            #[cfg(not(target_os = "windows"))]
+            let predicted_on_left = true;
             let spec = HoverPreviewSpec {
                 content: content.clone(),
                 geometry: geom,
-                opened_on_left: on_left,
+                opened_on_left: predicted_on_left,
             };
             #[cfg(not(target_os = "windows"))]
             let non_win_bounds = main_bounds_opt.map(|mb| {
@@ -2843,7 +2963,7 @@ impl ShellController {
                     total_h,
                 )
             });
-            let ok = handle
+            let ok = reuse_handle
                 .update(cx, |_, win, cx| {
                     #[cfg(not(target_os = "windows"))]
                     if let Some((b, left_side)) = non_win_bounds {
@@ -2859,6 +2979,17 @@ impl ShellController {
                 })
                 .is_ok();
             if ok {
+                #[cfg(target_os = "windows")]
+                {
+                    let pos_view = view;
+                    cx.spawn(async move |cx| {
+                        let actual_on_left = position_hover_preview_popup(placement);
+                        let _ = reuse_handle.update(cx, |_, _, cx| {
+                            pos_view.update(cx, |v, cx| v.set_opened_on_left(actual_on_left, cx));
+                        });
+                    })
+                    .detach();
+                }
                 self.hover_preview_visible = true;
                 self.hover_preview_active_target = Some(req.target);
                 self.hover_preview_last_req = Some(req);
@@ -3386,7 +3517,7 @@ impl ShellController {
         }
     }
 
-    fn ensure_window(&mut self, cx: &mut App) {
+    fn ensure_window(&mut self, anchor_at_capsule: bool, cx: &mut App) {
         self.quiet_idle_since = None;
         self.idle_reclaimed = false;
         self.close_hover_preview(cx);
@@ -3404,7 +3535,7 @@ impl ShellController {
                 view.update(cx, |ws, cx| {
                     is_pinned = ws.is_window_pinned();
                     was_capsule_standby = ws.stage != FloatingStage::FullPanel;
-                    ws.restore_full_panel(true, false, window, cx);
+                    ws.restore_full_panel(true, false, anchor_at_capsule, window, cx);
                     if ws.history_snapshot_dirty && !was_capsule_standby {
                         ws.history_snapshot_dirty = false;
                         ws.history.update(cx, |h, cx| h.refresh_items(cx));
@@ -3425,7 +3556,10 @@ impl ShellController {
             if res.is_ok() {
                 let keep_topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
                 if !was_capsule_standby {
-                    bring_own_window_to_front(keep_topmost);
+                    cx.spawn(async move |_| {
+                        bring_own_window_to_front(keep_topmost);
+                    })
+                    .detach();
                 } else {
                     set_own_window_topmost(keep_topmost);
                 }
@@ -3648,6 +3782,10 @@ impl ShellController {
     }
 
     fn show_panel(&mut self, cx: &mut App) {
+        self.show_panel_with_anchor(false, cx);
+    }
+
+    fn show_panel_with_anchor(&mut self, anchor_at_capsule: bool, cx: &mut App) {
         if let Some(settings) = &self.settings_window {
             if settings.restore_main_panel_on_close && self.active_window.is_some() {
                 self.close_settings_window(true, cx);
@@ -3655,7 +3793,7 @@ impl ShellController {
             }
             self.close_settings_window(false, cx);
         }
-        self.ensure_window(cx);
+        self.ensure_window(anchor_at_capsule, cx);
     }
 
     fn open_settings_window(&mut self, cx: &mut App) {
@@ -3904,8 +4042,10 @@ impl ShellController {
             return;
         };
 
-        // Step 1: Reveal the untouched main panel FIRST so returning to Slim/Dual clipboard is
-        // instantaneous and 100% zero-flash (no resize, no SetWindowPos move, no morph).
+        // Step 1: Synchronize theme/config & search focus on the hidden main panel FIRST while
+        // still inside `cx`, so its very first visible frame matches any theme/scale/locale
+        // edits made in Settings with zero lag.
+        let mut reveal_main: Option<(AnyWindowHandle, bool)> = None;
         if restore_main_if_requested
             && state.restore_main_panel_on_close
             && let Some((main_handle, main_view)) = self.active_window.as_ref().cloned()
@@ -3916,9 +4056,11 @@ impl ShellController {
                 .update(cx, |_, window, cx| {
                     main_view.update(cx, |ws, cx| {
                         is_pinned = ws.is_window_pinned();
+                        ws.capsule_expand_trigger = cfg.capsule_expand_trigger;
                         ws.hover_expanded_panel = false;
                         ws.is_focused = true;
                         ws.stage = FloatingStage::FullPanel;
+                        ws.apply_theme_immediately(window, cx);
                         if ws.history_snapshot_dirty {
                             ws.history_snapshot_dirty = false;
                             ws.history.update(cx, |h, cx| h.refresh_items(cx));
@@ -3926,35 +4068,46 @@ impl ShellController {
                         ws.history.update(cx, |h, cx| h.focus_search(window, cx));
                         cx.notify();
                     });
+                    window.refresh();
                 })
                 .is_ok();
             if ok {
                 let keep_topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
-                bring_own_window_to_front(keep_topmost);
-                let _ = main_handle.update(cx, |_, window, _| {
-                    window.activate_window();
-                });
+                reveal_main = Some((main_handle, keep_topmost));
                 self.last_window_focused = true;
                 self.awaiting_initial_focus = false;
                 self.blur_started_at = None;
                 self.panel_opened_at = Some(Instant::now());
-                self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(380));
+                self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(450));
                 if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
                     sm.mark_shown();
                 }
             }
         }
 
-        // Step 2: Close the Settings window after the main panel is already visible.
-        #[cfg(target_os = "windows")]
-        if state.native_hwnd != 0 {
-            unregister_pin_sticker_hwnd(state.native_hwnd);
-        }
-        #[cfg(not(target_os = "windows"))]
-        let _ = state.native_hwnd;
-        let _ = state.handle.update(cx, |_, window, _| {
-            window.remove_window();
-        });
+        // Step 2: Execute Win32 show/foreground + Settings removal AFTER GPUI releases the
+        // current `App` borrow so `WM_ACTIVATE` / `WM_PAINT` never trigger `RefCell` re-entrancy.
+        let settings_handle = state.handle;
+        let settings_hwnd = state.native_hwnd;
+        cx.spawn(async move |cx| {
+            if let Some((main_handle, keep_topmost)) = reveal_main {
+                bring_own_window_to_front(keep_topmost);
+                let _ = main_handle.update(cx, |_, window, _| {
+                    window.activate_window();
+                    window.refresh();
+                });
+            }
+            #[cfg(target_os = "windows")]
+            if settings_hwnd != 0 {
+                unregister_pin_sticker_hwnd(settings_hwnd);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = settings_hwnd;
+            let _ = settings_handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        })
+        .detach();
     }
 
     fn hide_panel(&mut self, cx: &mut App) {
@@ -4307,7 +4460,7 @@ impl ShellController {
                         .is_none_or(|until| now >= until);
                 let _ = handle.update(cx, |_, window, cx| {
                     view.update(cx, |ws, cx| {
-                        ws.restore_full_panel(allow_expand, false, window, cx);
+                        ws.restore_full_panel(allow_expand, false, true, window, cx);
                     });
                 });
             }
@@ -4453,7 +4606,7 @@ impl ShellController {
                 }
                 ShellAction::CapsuleExpandFull => {
                     self.close_hover_preview(cx);
-                    self.show_panel(cx);
+                    self.show_panel_with_anchor(true, cx);
                 }
             }
         }
@@ -4642,6 +4795,7 @@ impl ShellController {
                     self.close_settings_window(true, cx);
                 }
             }
+            let main_hidden = self.settings_window.is_some();
             if let Some((handle, view)) = &self.active_window {
                 let view = view.clone();
                 let res = handle.update(cx, |_, window, cx| {
@@ -4650,6 +4804,7 @@ impl ShellController {
                             history_changed,
                             config_changed,
                             update_changed,
+                            main_hidden,
                             window,
                             cx,
                         )

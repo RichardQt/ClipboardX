@@ -11,7 +11,7 @@ use clipboardx_model::{
 use clipboardx_ocr::InstalledOcrPlugin;
 use clipboardx_platform::{
     CapturedHotkeyEvent, DesktopSessionDiagnostics, DesktopSessionKind, HotkeyCaptureGuard,
-    is_own_process_foreground, is_reserved_system_hotkey, list_running_desktop_apps,
+    is_any_own_window_foreground, is_reserved_system_hotkey, list_running_desktop_apps,
     open_external_url, reveal_file_in_os, start_hotkey_capture,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -442,7 +442,7 @@ impl SettingsView {
                                     view.stop_hotkey_recording();
                                     return false;
                                 };
-                                if !is_own_process_foreground() {
+                                if !is_any_own_window_foreground() {
                                     view.stop_hotkey_recording();
                                     cx.notify();
                                     return false;
