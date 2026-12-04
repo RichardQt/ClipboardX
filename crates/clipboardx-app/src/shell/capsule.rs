@@ -9,396 +9,287 @@ use gpui_kit::{
 use crate::icons::{
     brand_capsule_mark, is_blind_dragging, reset_blind_drag_click_guard, was_blind_drag_consumed,
 };
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, lerp_hsla};
 
-/// Logical dimensions for the vertical pill mini-capsule (`38x58`, `r = 999`).
+/// Logical dimensions for the vertical pill mini-capsule (`38x58`, `r = 19`).
 pub const CAPSULE_IDLE_WIDTH: f32 = 38.0;
 pub const CAPSULE_IDLE_HEIGHT: f32 = 58.0;
+pub const CAPSULE_IDLE_RADIUS: f32 = CAPSULE_IDLE_WIDTH * 0.5;
+const CAPSULE_RIM_INSET: f32 = 1.5;
 
 /// Duration of the capture-confirmation pulse feedback after a new clip arrives.
 pub const CAPSULE_PULSE_MS: f32 = 650.0;
 
-/// Borderless liquid optical glass material parameters for the mini-capsule shell.
-pub struct CapsuleLiquidGlassStyle {
-    pub bg: Background,
+/// Opaque, zero-border two-layer concentric tonal surface parameters for the mini-capsule shell.
+pub struct CapsuleSurfaceStyle {
+    pub rim_bg: Background,
+    pub core_bg: Background,
+    pub indicator_color: Hsla,
+    pub indicator_width: f32,
+    pub indicator_glow: Option<Hsla>,
     pub shadows: Vec<BoxShadow>,
 }
 
-fn rgba_hex(hex: u32, alpha: f32) -> Hsla {
+fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
+    c.a = a.clamp(0.0, 1.0);
+    c
+}
+
+fn pure_white(a: f32) -> Hsla {
     Rgba {
-        r: ((hex >> 16) & 0xFF) as f32 / 255.0,
-        g: ((hex >> 8) & 0xFF) as f32 / 255.0,
-        b: (hex & 0xFF) as f32 / 255.0,
-        a: alpha,
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: a.clamp(0.0, 1.0),
     }
     .into()
 }
 
-fn glass_gradient(top_left: Hsla, bottom_right: Hsla) -> Background {
+fn pure_black(a: f32) -> Hsla {
+    Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: a.clamp(0.0, 1.0),
+    }
+    .into()
+}
+
+fn vertical_gradient(top: Hsla, bottom: Hsla) -> Background {
     linear_gradient(
-        135.0,
-        linear_color_stop(top_left, 0.0),
-        linear_color_stop(bottom_right, 1.0),
+        180.0,
+        linear_color_stop(top, 0.0),
+        linear_color_stop(bottom, 1.0),
     )
 }
 
-/// Computes borderless liquid glass linear gradient, inset specular refraction shadows,
-/// and dual-layer ambient drop shadows for the current theme and interaction state.
-pub fn capsule_liquid_glass_style(
-    is_dark: bool,
-    hovered: bool,
-    dragging: bool,
-    pulse_strength: f32,
-) -> CapsuleLiquidGlassStyle {
-    let pulse = pulse_strength.clamp(0.0, 1.0);
-    if is_dark {
-        if dragging {
-            CapsuleLiquidGlassStyle {
-                bg: glass_gradient(rgba_hex(0x313B52, 0.70), rgba_hex(0x171D2A, 0.58)),
-                shadows: vec![
-                    BoxShadow {
-                        color: rgba_hex(0xFFFFFF, 0.26),
-                        offset: point(px(0.0), px(1.0)),
-                        blur_radius: px(1.5),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x000000, 0.40),
-                        offset: point(px(0.0), px(-1.5)),
-                        blur_radius: px(3.0),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x000000, 0.42),
-                        offset: point(px(0.0), px(8.0)),
-                        blur_radius: px(16.0),
-                        spread_radius: px(-2.0),
-                        inset: false,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x000000, 0.24),
-                        offset: point(px(0.0), px(3.0)),
-                        blur_radius: px(6.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    },
-                ],
-            }
-        } else if hovered {
-            CapsuleLiquidGlassStyle {
-                bg: glass_gradient(rgba_hex(0x3B4863, 0.66), rgba_hex(0x1B2333, 0.52)),
-                shadows: vec![
-                    BoxShadow {
-                        color: rgba_hex(0xBFE0FF, 0.34),
-                        offset: point(px(0.0), px(1.0)),
-                        blur_radius: px(2.0),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x000000, 0.34),
-                        offset: point(px(0.0), px(-1.0)),
-                        blur_radius: px(2.5),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x60A5FA, 0.24),
-                        offset: point(px(0.0), px(0.0)),
-                        blur_radius: px(8.0),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x3B82F6, 0.26),
-                        offset: point(px(0.0), px(0.0)),
-                        blur_radius: px(14.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x000000, 0.38),
-                        offset: point(px(0.0), px(7.0)),
-                        blur_radius: px(15.0),
-                        spread_radius: px(-2.0),
-                        inset: false,
-                    },
-                ],
-            }
-        } else if pulse > 0.01 {
-            CapsuleLiquidGlassStyle {
-                bg: glass_gradient(
-                    rgba_hex(0x253D5C, 0.56 + 0.08 * pulse),
-                    rgba_hex(0x142235, 0.44 + 0.08 * pulse),
-                ),
-                shadows: vec![
-                    BoxShadow {
-                        color: rgba_hex(0x38BDF8, 0.22 + 0.20 * pulse),
-                        offset: point(px(0.0), px(1.0)),
-                        blur_radius: px(3.0),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x22C55E, 0.26 * pulse),
-                        offset: point(px(0.0), px(-1.0)),
-                        blur_radius: px(5.0),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x38BDF8, 0.30 * pulse),
-                        offset: point(px(0.0), px(0.0)),
-                        blur_radius: px(14.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x000000, 0.36),
-                        offset: point(px(0.0), px(6.0)),
-                        blur_radius: px(15.0),
-                        spread_radius: px(-2.0),
-                        inset: false,
-                    },
-                ],
-            }
-        } else {
-            CapsuleLiquidGlassStyle {
-                bg: glass_gradient(rgba_hex(0x2C3548, 0.56), rgba_hex(0x141822, 0.44)),
-                shadows: vec![
-                    BoxShadow {
-                        color: rgba_hex(0xFFFFFF, 0.22),
-                        offset: point(px(0.0), px(1.0)),
-                        blur_radius: px(1.5),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x000000, 0.34),
-                        offset: point(px(0.0), px(-1.0)),
-                        blur_radius: px(2.5),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0xFFFFFF, 0.08),
-                        offset: point(px(1.0), px(0.0)),
-                        blur_radius: px(1.0),
-                        spread_radius: px(0.0),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x000000, 0.34),
-                        offset: point(px(0.0), px(6.0)),
-                        blur_radius: px(16.0),
-                        spread_radius: px(-2.0),
-                        inset: false,
-                    },
-                    BoxShadow {
-                        color: rgba_hex(0x000000, 0.20),
-                        offset: point(px(0.0), px(2.0)),
-                        blur_radius: px(5.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    },
-                ],
-            }
-        }
-    } else if dragging {
-        CapsuleLiquidGlassStyle {
-            bg: glass_gradient(rgba_hex(0xFFFFFF, 0.84), rgba_hex(0xE6EEF9, 0.66)),
-            shadows: vec![
-                BoxShadow {
-                    color: rgba_hex(0xFFFFFF, 0.92),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(1.5),
-                    spread_radius: px(0.0),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x0F172A, 0.12),
-                    offset: point(px(0.0), px(-1.5)),
-                    blur_radius: px(3.0),
-                    spread_radius: px(0.0),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x0F172A, 0.11),
-                    offset: point(px(0.0), px(8.0)),
-                    blur_radius: px(16.0),
-                    spread_radius: px(-1.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x0F172A, 0.07),
-                    offset: point(px(0.0), px(3.0)),
-                    blur_radius: px(6.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ],
-        }
-    } else if hovered {
-        CapsuleLiquidGlassStyle {
-            bg: glass_gradient(rgba_hex(0xFFFFFF, 0.82), rgba_hex(0xDCEAFF, 0.60)),
-            shadows: vec![
-                BoxShadow {
-                    color: rgba_hex(0xFFFFFF, 0.96),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.0),
-                    spread_radius: px(0.0),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x2563EB, 0.16),
-                    offset: point(px(0.0), px(-1.0)),
-                    blur_radius: px(4.0),
-                    spread_radius: px(0.0),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x2563EB, 0.15),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(13.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x0F172A, 0.09),
-                    offset: point(px(0.0), px(6.0)),
-                    blur_radius: px(15.0),
-                    spread_radius: px(-1.0),
-                    inset: false,
-                },
-            ],
-        }
-    } else if pulse > 0.01 {
-        CapsuleLiquidGlassStyle {
-            bg: glass_gradient(
-                rgba_hex(0xF0F9FF, 0.72 + 0.10 * pulse),
-                rgba_hex(0xDBEAFE, 0.48 + 0.12 * pulse),
-            ),
-            shadows: vec![
-                BoxShadow {
-                    color: rgba_hex(0xFFFFFF, 0.96),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.0),
-                    spread_radius: px(0.0),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x2563EB, 0.22 * pulse),
-                    offset: point(px(0.0), px(-1.0)),
-                    blur_radius: px(5.0),
-                    spread_radius: px(0.0),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x2563EB, 0.20 * pulse),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(13.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x0F172A, 0.085),
-                    offset: point(px(0.0), px(6.0)),
-                    blur_radius: px(15.0),
-                    spread_radius: px(-1.0),
-                    inset: false,
-                },
-            ],
-        }
-    } else {
-        CapsuleLiquidGlassStyle {
-            bg: glass_gradient(rgba_hex(0xFFFFFF, 0.72), rgba_hex(0xDCE8FA, 0.48)),
-            shadows: vec![
-                BoxShadow {
-                    color: rgba_hex(0xFFFFFF, 0.92),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(1.5),
-                    spread_radius: px(0.0),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x0F172A, 0.10),
-                    offset: point(px(0.0), px(-1.0)),
-                    blur_radius: px(2.5),
-                    spread_radius: px(0.0),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: rgba_hex(0xFFFFFF, 0.45),
-                    offset: point(px(1.0), px(0.0)),
-                    blur_radius: px(1.0),
-                    spread_radius: px(0.0),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x0F172A, 0.085),
-                    offset: point(px(0.0), px(6.0)),
-                    blur_radius: px(16.0),
-                    spread_radius: px(-1.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x0F172A, 0.055),
-                    offset: point(px(0.0), px(2.5)),
-                    blur_radius: px(6.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba_hex(0x0F172A, 0.04),
-                    offset: point(px(0.0), px(0.5)),
-                    blur_radius: px(1.5),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ],
-        }
+fn drop_shadow(color: Hsla, offset_x: f32, offset_y: f32, blur: f32, spread: f32) -> BoxShadow {
+    BoxShadow {
+        color,
+        offset: point(px(offset_x), px(offset_y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset: false,
     }
 }
 
-/// Renders the `38x58` liquid optical glass mini-capsule with top specular sheen arc,
-/// layered ClipboardX brand mark, hover spring scaling, blind-drag guard, and pulse dot.
+/// Computes opaque concentric rim + core tonal gradients, bottom status indicator styling,
+/// and non-inset drop shadows strictly from the active `ThemePalette`.
+pub fn capsule_surface_style(
+    palette: &ThemePalette,
+    hovered: bool,
+    dragging: bool,
+    pulse_strength: f32,
+) -> CapsuleSurfaceStyle {
+    let pulse = pulse_strength.clamp(0.0, 1.0);
+    let is_pulsing = !dragging && !hovered && pulse > 0.01;
+
+    let (rim_bg, core_bg, shadows) = if palette.is_dark {
+        let idle_rim_top = lerp_hsla(palette.bg_hover, pure_white(1.0), 0.22);
+        let idle_rim_bottom = lerp_hsla(palette.bg_surface, palette.bg_window, 0.45);
+        let idle_core_top = lerp_hsla(palette.bg_elevated, palette.bg_surface, 0.30);
+        let idle_core_bottom = lerp_hsla(palette.bg_surface, palette.bg_window, 0.55);
+
+        let idle_shadows = || {
+            vec![
+                drop_shadow(pure_black(0.42), 0.0, 1.0, 3.0, 0.0),
+                drop_shadow(pure_black(0.32), 0.0, 4.0, 10.0, -1.0),
+                drop_shadow(pure_black(0.26), 0.0, 10.0, 22.0, -3.0),
+            ]
+        };
+
+        if dragging {
+            (
+                vertical_gradient(
+                    lerp_hsla(palette.bg_hover, pure_white(1.0), 0.30),
+                    palette.bg_surface,
+                ),
+                vertical_gradient(palette.bg_elevated, palette.bg_surface),
+                vec![
+                    drop_shadow(pure_black(0.36), 0.0, 2.0, 4.0, 0.0),
+                    drop_shadow(pure_black(0.46), 0.0, 12.0, 24.0, -2.0),
+                ],
+            )
+        } else if hovered {
+            (
+                vertical_gradient(
+                    lerp_hsla(palette.accent_blue, pure_white(1.0), 0.24),
+                    lerp_hsla(palette.bg_selected, palette.accent_blue, 0.35),
+                ),
+                vertical_gradient(
+                    lerp_hsla(palette.bg_elevated, palette.accent_blue, 0.14),
+                    lerp_hsla(palette.bg_surface, palette.bg_selected, 0.35),
+                ),
+                vec![
+                    drop_shadow(with_alpha(palette.accent_blue, 0.28), 0.0, 0.0, 12.0, 0.0),
+                    drop_shadow(pure_black(0.42), 0.0, 1.5, 3.0, 0.0),
+                    drop_shadow(pure_black(0.36), 0.0, 8.0, 18.0, -2.0),
+                ],
+            )
+        } else if is_pulsing {
+            let mut shadows = vec![drop_shadow(
+                with_alpha(palette.accent_blue, 0.32 * pulse),
+                0.0,
+                0.0,
+                14.0,
+                0.0,
+            )];
+            shadows.extend(idle_shadows());
+            (
+                vertical_gradient(
+                    lerp_hsla(idle_rim_top, palette.accent_blue, 0.75 * pulse),
+                    lerp_hsla(idle_rim_bottom, palette.accent_green, 0.45 * pulse),
+                ),
+                vertical_gradient(
+                    lerp_hsla(idle_core_top, palette.accent_blue_soft, 0.55 * pulse),
+                    idle_core_bottom,
+                ),
+                shadows,
+            )
+        } else {
+            (
+                vertical_gradient(idle_rim_top, idle_rim_bottom),
+                vertical_gradient(idle_core_top, idle_core_bottom),
+                idle_shadows(),
+            )
+        }
+    } else {
+        let ink = palette.text_primary;
+        let idle_rim_top = pure_white(1.0);
+        let idle_rim_bottom = lerp_hsla(palette.bg_elevated, palette.text_muted, 0.16);
+        let idle_core_top = pure_white(1.0);
+        let idle_core_bottom = lerp_hsla(palette.bg_window, palette.bg_elevated, 0.45);
+
+        let idle_shadows = || {
+            vec![
+                drop_shadow(with_alpha(ink, 0.14), 0.0, 0.5, 2.0, 0.0),
+                drop_shadow(with_alpha(ink, 0.10), 0.0, 4.0, 10.0, -1.0),
+                drop_shadow(with_alpha(ink, 0.08), 0.0, 10.0, 22.0, -3.0),
+            ]
+        };
+
+        if dragging {
+            (
+                vertical_gradient(
+                    pure_white(1.0),
+                    lerp_hsla(palette.bg_elevated, palette.text_muted, 0.22),
+                ),
+                vertical_gradient(pure_white(1.0), palette.bg_elevated),
+                vec![
+                    drop_shadow(with_alpha(ink, 0.14), 0.0, 2.0, 4.0, 0.0),
+                    drop_shadow(with_alpha(ink, 0.16), 0.0, 12.0, 24.0, -2.0),
+                ],
+            )
+        } else if hovered {
+            (
+                vertical_gradient(
+                    lerp_hsla(pure_white(1.0), palette.accent_blue_soft, 0.55),
+                    lerp_hsla(palette.accent_blue_soft, palette.accent_blue, 0.32),
+                ),
+                vertical_gradient(
+                    pure_white(1.0),
+                    lerp_hsla(palette.bg_window, palette.accent_blue_soft, 0.55),
+                ),
+                vec![
+                    drop_shadow(with_alpha(palette.accent_blue, 0.20), 0.0, 0.0, 12.0, 0.0),
+                    drop_shadow(with_alpha(ink, 0.14), 0.0, 1.0, 2.5, 0.0),
+                    drop_shadow(with_alpha(ink, 0.12), 0.0, 8.0, 18.0, -2.0),
+                ],
+            )
+        } else if is_pulsing {
+            let mut shadows = vec![drop_shadow(
+                with_alpha(palette.accent_blue, 0.24 * pulse),
+                0.0,
+                0.0,
+                14.0,
+                0.0,
+            )];
+            shadows.extend(idle_shadows());
+            (
+                vertical_gradient(
+                    lerp_hsla(idle_rim_top, palette.accent_blue_soft, 0.70 * pulse),
+                    lerp_hsla(idle_rim_bottom, palette.accent_blue, 0.55 * pulse),
+                ),
+                vertical_gradient(
+                    idle_core_top,
+                    lerp_hsla(idle_core_bottom, palette.accent_blue_soft, 0.70 * pulse),
+                ),
+                shadows,
+            )
+        } else {
+            (
+                vertical_gradient(idle_rim_top, idle_rim_bottom),
+                vertical_gradient(idle_core_top, idle_core_bottom),
+                idle_shadows(),
+            )
+        }
+    };
+
+    let (indicator_width, indicator_color, indicator_glow) = if dragging {
+        (12.0, with_alpha(palette.text_secondary, 0.72), None)
+    } else if hovered {
+        (
+            13.0,
+            with_alpha(palette.accent_blue, 0.92),
+            Some(with_alpha(
+                palette.accent_blue,
+                if palette.is_dark { 0.45 } else { 0.30 },
+            )),
+        )
+    } else if pulse > 0.02 {
+        (
+            10.0 + 4.0 * pulse,
+            lerp_hsla(palette.accent_blue, palette.accent_green, 0.55 * pulse),
+            Some(with_alpha(palette.accent_blue, 0.50 * pulse)),
+        )
+    } else {
+        (
+            10.0,
+            with_alpha(
+                palette.text_muted,
+                if palette.is_dark { 0.36 } else { 0.30 },
+            ),
+            None,
+        )
+    };
+
+    CapsuleSurfaceStyle {
+        rim_bg,
+        core_bg,
+        indicator_color,
+        indicator_width,
+        indicator_glow,
+        shadows,
+    }
+}
+
+/// Renders the `38x58` concentric two-layer mini-capsule with layered ClipboardX brand mark,
+/// bottom status/grip indicator pill, hover spring scaling, and blind-drag click guard.
 pub fn render_idle_mini_capsule(
     icon_scale: f32,
     icon_opacity: f32,
-    pulse_strength: f32,
+    style: &CapsuleSurfaceStyle,
     palette: &ThemePalette,
     on_expand: Rc<dyn Fn()>,
 ) -> AnyElement {
-    let icon_sz = (24.0 * icon_scale).clamp(18.0, 28.0);
-    let pulse = pulse_strength.clamp(0.0, 1.0);
-    let sheen_top_alpha = if palette.is_dark { 0.18 } else { 0.65 };
-    let sheen_bg = linear_gradient(
-        180.0,
-        linear_color_stop(rgba_hex(0xFFFFFF, sheen_top_alpha), 0.0),
-        linear_color_stop(rgba_hex(0xFFFFFF, 0.0), 1.0),
-    );
-    let pulse_dot_color = if palette.is_dark {
-        rgba_hex(0x38BDF8, pulse)
-    } else {
-        rgba_hex(0x2563EB, pulse)
-    };
-    let pulse_glow_color = if palette.is_dark {
-        rgba_hex(0x38BDF8, 0.70 * pulse)
-    } else {
-        rgba_hex(0x2563EB, 0.70 * pulse)
-    };
+    let icon_sz = (23.0 * icon_scale).clamp(18.0, 27.0);
+    let inner_radius = CAPSULE_IDLE_RADIUS - CAPSULE_RIM_INSET;
+
+    let mut indicator = div()
+        .w(px(style.indicator_width))
+        .h(px(3.0))
+        .rounded(px(999.0))
+        .bg(style.indicator_color);
+    if let Some(glow) = style.indicator_glow {
+        indicator = indicator.shadow(vec![drop_shadow(glow, 0.0, 0.0, 5.0, 0.0)]);
+    }
 
     div()
         .id("mini-capsule-idle")
-        .relative()
         .cursor_pointer()
         .size_full()
-        .rounded(px(999.0))
-        .flex()
-        .items_center()
-        .justify_center()
+        .p(px(CAPSULE_RIM_INSET))
+        .rounded(px(CAPSULE_IDLE_RADIUS))
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, _| {
             reset_blind_drag_click_guard();
         })
@@ -409,45 +300,61 @@ pub fn render_idle_mini_capsule(
         })
         .child(
             div()
-                .absolute()
-                .top(px(2.0))
-                .left(px(5.5))
-                .w(px(27.0))
-                .h(px(17.0))
-                .rounded(px(999.0))
-                .bg(sheen_bg),
-        )
-        .child(
-            div()
-                .opacity(icon_opacity.clamp(0.0, 1.0))
+                .size_full()
+                .rounded(px(inner_radius))
+                .bg(style.core_bg)
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .child(brand_capsule_mark(icon_sz, palette.is_dark)),
+                .gap(px(5.0))
+                .pt(px(2.0))
+                .child(
+                    div()
+                        .opacity(icon_opacity.clamp(0.0, 1.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(brand_capsule_mark(icon_sz, palette.is_dark)),
+                )
+                .child(indicator),
         )
-        .when(pulse > 0.02, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .bottom(px(6.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .size(px(4.5))
-                            .rounded(px(999.0))
-                            .bg(pulse_dot_color)
-                            .shadow(vec![BoxShadow {
-                                color: pulse_glow_color,
-                                offset: point(px(0.0), px(0.0)),
-                                blur_radius: px(4.0),
-                                spread_radius: px(0.0),
-                                inset: false,
-                            }]),
-                    ),
-            )
-        })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use clipboardx_model::ThemeId;
+
+    use super::*;
+
+    #[test]
+    fn capsule_surface_styles_are_valid_and_non_inset_across_all_themes_and_states() {
+        let states = [
+            (false, false, 0.0),
+            (true, false, 0.0),
+            (false, true, 0.0),
+            (false, false, 0.75),
+        ];
+
+        for theme_id in ThemeId::ALL {
+            let palette = ThemePalette::from_theme_id(*theme_id);
+            for &(hovered, dragging, pulse) in &states {
+                let style = capsule_surface_style(&palette, hovered, dragging, pulse);
+                assert!(
+                    !style.shadows.is_empty(),
+                    "expected drop shadows for {theme_id:?}"
+                );
+                assert!(
+                    style.shadows.iter().all(|s| !s.inset),
+                    "capsule shadows must be strictly non-inset for {theme_id:?}"
+                );
+                assert!(
+                    style.indicator_width >= 10.0 && style.indicator_width <= 14.0,
+                    "unexpected indicator width {} for {theme_id:?}",
+                    style.indicator_width
+                );
+            }
+        }
+    }
 }

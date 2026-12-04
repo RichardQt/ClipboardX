@@ -267,7 +267,7 @@ impl MotionSpec {
 
     /// Capsule hover spring anticipation and hover open threshold.
     pub const CAPSULE_HOVER_SPRING_MS: f32 = 180.0;
-    pub const CAPSULE_HOVER_OPEN_MS: u64 = 20;
+    pub const CAPSULE_HOVER_OPEN_MS: u64 = 0;
     pub const CAPSULE_HOVER_ICON_SCALE: f32 = 1.14;
     /// Panel to mini-capsule collapse duration.
     pub const CAPSULE_COLLAPSE_MS: f32 = 180.0;
@@ -491,6 +491,7 @@ mod tests {
         assert_eq!(MotionSpec::FULL_EXPAND_MS, 180.0);
         assert_eq!(MotionSpec::CAPSULE_COLLAPSE_MS, 180.0);
         assert_eq!(MotionSpec::CAPSULE_SETTLE_TOTAL_MS, 210.0);
+        assert_eq!(MotionSpec::CAPSULE_HOVER_OPEN_MS, 0);
         assert_eq!(MotionSpec::THEME_CROSSFADE_MS, 280.0);
         assert_eq!(MotionSpec::IMAGE_HOVER_ENTER_MS, 150.0);
         assert_eq!(MotionSpec::IMAGE_HOVER_SLIDE_X, 6.0);

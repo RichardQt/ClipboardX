@@ -35,7 +35,8 @@ pub use ffi::{
     primary_monitor_work_area, register_newly_created_pin_sticker_hwnd, remember_own_window_hwnd,
     reset_hover_preview_popup_hwnd, reset_own_window_hwnd, reset_transient_popup_hwnd,
     resize_own_window_clamped, set_hover_preview_resize_dragging, set_own_window_topmost,
-    show_pin_sticker_window, snap_capsule_after_drag, snapshot_own_process_hwnds,
+    show_hover_preview_popup, show_pin_sticker_window, snap_capsule_after_drag,
+    snapshot_own_process_hwnds,
     trim_process_working_set, try_acquire_single_instance, unregister_pin_sticker_hwnd,
     update_hover_preview_card_height,
 };
