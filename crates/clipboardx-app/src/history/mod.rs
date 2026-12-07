@@ -17,8 +17,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
-    ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, ObjectFit, Pixels, Point,
-    Render, SharedString, StyledText, Subscription, Task, Window, div, img, list, px,
+    ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent, ObjectFit,
+    Pixels, Point, Render, SharedString, StyledText, Subscription, Task, Window, div, img, list,
+    px,
 };
 use rust_i18n::t;
 
@@ -47,6 +48,7 @@ const TAB_HOVER_DWELL_MS: u64 = 55;
 const SLIM_LIST_TOP_LOGICAL_Y: f32 = 70.0;
 const INITIAL_FETCH_LIMIT: usize = 120;
 const MAX_FETCH_LIMIT: usize = 2400;
+const POINTER_HOVER_UNLOCK_DISTANCE_PX: f32 = 4.0;
 
 #[inline]
 fn spx(ui_scale: f32, base: f32) -> f32 {
@@ -114,6 +116,128 @@ enum RowEntry {
     Vault(VaultEntry),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowKey {
+    Clip(ClipItemId),
+    Vault(VaultEntryId),
+}
+
+impl RowEntry {
+    fn key(&self) -> RowKey {
+        match self {
+            Self::Clip(summary) => RowKey::Clip(summary.id),
+            Self::Vault(entry) => RowKey::Vault(entry.id),
+        }
+    }
+}
+
+/// Resolves the next `active_index` after reloading rows:
+/// - Empty list -> `None`.
+/// - `reset_to_top` (invocation / search / tab / group reset) -> `Some(0)`.
+/// - Previously active entry still present -> follow that entry's ID to its new index.
+/// - Previously active entry removed (e.g. deleted or filtered out) -> clamp previous index.
+/// - No prior selection -> `Some(0)`.
+pub(crate) fn resolve_refreshed_active_index(
+    new_keys: &[RowKey],
+    prev_index: Option<usize>,
+    prev_key: Option<RowKey>,
+    reset_to_top: bool,
+) -> Option<usize> {
+    if new_keys.is_empty() {
+        return None;
+    }
+    if reset_to_top {
+        return Some(0);
+    }
+    if let Some(key) = prev_key
+        && let Some(found) = new_keys.iter().position(|k| *k == key)
+    {
+        return Some(found);
+    }
+    match prev_index {
+        Some(idx) => Some(idx.min(new_keys.len() - 1)),
+        None => Some(0),
+    }
+}
+
+/// Gates pointer hover takeover after panel invocation, search edits, or keyboard navigation
+/// so a stationary cursor resting over the list or tab bar never steals `active_index`.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct PointerHoverGuard {
+    suppressed: bool,
+    anchor: Option<(f32, f32)>,
+    pointer_row: Option<usize>,
+}
+
+impl PointerHoverGuard {
+    pub(crate) fn armed() -> Self {
+        Self {
+            suppressed: true,
+            anchor: None,
+            pointer_row: None,
+        }
+    }
+
+    pub(crate) fn arm(&mut self) {
+        self.suppressed = true;
+        self.anchor = None;
+    }
+
+    pub(crate) fn arm_fresh(&mut self) {
+        self.suppressed = true;
+        self.anchor = None;
+        self.pointer_row = None;
+    }
+
+    pub(crate) fn is_suppressed(&self) -> bool {
+        self.suppressed
+    }
+
+    pub(crate) fn pointer_row(&self) -> Option<usize> {
+        self.pointer_row
+    }
+
+    pub(crate) fn clear_pointer_row(&mut self) {
+        self.pointer_row = None;
+    }
+
+    pub(crate) fn on_row_hover(&mut self, idx: usize, entered: bool) -> bool {
+        if entered {
+            self.pointer_row = Some(idx);
+        } else if self.pointer_row == Some(idx) {
+            self.pointer_row = None;
+        }
+        !self.suppressed
+    }
+
+    /// Unlocks hover once the pointer genuinely moves by at least `POINTER_HOVER_UNLOCK_DISTANCE_PX`,
+    /// absorbing synthetic OS `WM_MOUSEMOVE` events emitted on window show/focus/resize.
+    pub(crate) fn on_mouse_move(&mut self, x: f32, y: f32) -> Option<Option<usize>> {
+        if !self.suppressed {
+            return None;
+        }
+        match self.anchor {
+            None => {
+                self.anchor = Some((x, y));
+                None
+            }
+            Some((ax, ay)) => {
+                let dx = x - ax;
+                let dy = y - ay;
+                let threshold_sq =
+                    POINTER_HOVER_UNLOCK_DISTANCE_PX * POINTER_HOVER_UNLOCK_DISTANCE_PX;
+                if dx * dx + dy * dy >= threshold_sq {
+                    self.suppressed = false;
+                    self.anchor = None;
+                    Some(self.pointer_row)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ContextMenuState {
     row_index: usize,
@@ -174,6 +298,7 @@ pub struct HistoryPanel {
     total_count: u64,
     active_index: Option<usize>,
     pointer_hovered_index: Option<usize>,
+    hover_guard: PointerHoverGuard,
     context_menu: Option<ContextMenuState>,
     selected_item: Option<ClipItem>,
     prepared_preview: Option<PreparedPreview>,
@@ -247,6 +372,7 @@ impl HistoryPanel {
                     this.fetch_limit = INITIAL_FETCH_LIMIT;
                     this.active_index = None;
                     this.pointer_hovered_index = None;
+                    this.hover_guard.arm();
                     this.refresh_items_with_scroll(cx, true);
                 }
             }
@@ -298,6 +424,7 @@ impl HistoryPanel {
             total_count: 0,
             active_index: None,
             pointer_hovered_index: None,
+            hover_guard: PointerHoverGuard::armed(),
             context_menu: None,
             selected_item: None,
             prepared_preview: None,
@@ -365,6 +492,66 @@ impl HistoryPanel {
         }
     }
 
+    /// Suppresses accidental stationary-cursor hover takeover until genuine pointer movement.
+    pub fn arm_pointer_hover_guard(&mut self) {
+        self.hover_tab_task = None;
+        self.hover_guard.arm_fresh();
+    }
+
+    /// Resets transient filters, scroll offset, and selection back to row 0 for a fresh panel
+    /// invocation (`Ctrl+Q`, tray activation, or waking from mini-capsule standby).
+    pub fn prepare_for_invocation(
+        &mut self,
+        force_reload: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.hover_tab_task = None;
+        self.context_menu = None;
+        self.group_popover_open = false;
+        self.pointer_hovered_index = None;
+        self.preview_selection.borrow_mut().clear();
+        self.hover_guard.arm_fresh();
+        if self.is_slim {
+            (self.on_request)(PanelRequest::HoverPreview(None));
+        }
+
+        let mut needs_reload = force_reload;
+        if !self.is_editing_inline_form() {
+            if self.active_tab != FilterTab::All {
+                self.active_tab = FilterTab::All;
+                needs_reload = true;
+            }
+            if self.active_group.is_some() {
+                self.active_group = None;
+                needs_reload = true;
+            }
+            if !self.search_query.is_empty() {
+                self.search_query.clear();
+                self.search_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                needs_reload = true;
+            }
+            if self.fetch_limit != INITIAL_FETCH_LIMIT {
+                self.fetch_limit = INITIAL_FETCH_LIMIT;
+                needs_reload = true;
+            }
+        }
+
+        if needs_reload {
+            self.refresh_items_with_scroll(cx, true);
+        } else {
+            let mut top = self.list_state.logical_scroll_top();
+            top.item_ix = 0;
+            top.offset_in_item = px(0.0);
+            self.list_state.scroll_to(top);
+            self.active_index = (!self.rows.is_empty()).then_some(0);
+            self.warm_visible_thumbnails();
+            self.load_preview_entry();
+            cx.notify();
+        }
+    }
+
     /// Reloads history items, groups, unlocked vault entries, and image thumbnails,
     /// preserving the current virtualized scroll offset unless a filter/query reset occurred.
     pub fn refresh_items(&mut self, cx: &mut Context<'_, Self>) {
@@ -373,6 +560,10 @@ impl HistoryPanel {
 
     fn refresh_items_with_scroll(&mut self, cx: &mut Context<'_, Self>, reset_scroll: bool) {
         let prev_scroll = self.list_state.logical_scroll_top();
+        let prev_active_index = self.active_index;
+        let prev_active_key = prev_active_index
+            .and_then(|idx| self.rows.get(idx))
+            .map(RowEntry::key);
         let cfg = self.runtime.snapshot_config();
         let tab = self.active_tab;
         let query = self.search_query.clone();
@@ -465,6 +656,7 @@ impl HistoryPanel {
         if self.rows.is_empty() {
             self.active_index = None;
             self.pointer_hovered_index = None;
+            self.hover_guard.clear_pointer_row();
             self.context_menu = None;
             self.selected_item = None;
             self.prepared_preview = None;
@@ -479,15 +671,20 @@ impl HistoryPanel {
             {
                 self.context_menu = None;
             }
-            match self.active_index {
-                None => {
-                    self.active_index = Some(0);
-                }
-                Some(idx) if idx >= self.rows.len() => {
-                    self.active_index = Some(self.rows.len() - 1);
-                }
-                _ => {}
+            if self
+                .hover_guard
+                .pointer_row()
+                .is_some_and(|ix| ix >= self.rows.len())
+            {
+                self.hover_guard.clear_pointer_row();
             }
+            let new_keys: Vec<RowKey> = self.rows.iter().map(RowEntry::key).collect();
+            self.active_index = resolve_refreshed_active_index(
+                &new_keys,
+                prev_active_index,
+                prev_active_key,
+                reset_scroll,
+            );
             self.load_preview_entry();
         }
         cx.notify();
@@ -869,6 +1066,52 @@ impl HistoryPanel {
                 self.cached_image = None;
             }
         }
+    }
+
+    fn navigate_keyboard_to(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        self.hover_tab_task = None;
+        self.hover_guard.arm();
+        let cleared_pointer = self.pointer_hovered_index.take().is_some();
+        self.select_index(index, cx);
+        if cleared_pointer {
+            cx.notify();
+        }
+    }
+
+    fn apply_row_hover(&mut self, idx: usize, entered: bool, cx: &mut Context<'_, Self>) {
+        if self.context_menu.is_some() {
+            return;
+        }
+        if entered && idx >= self.rows.len() {
+            return;
+        }
+        if !self.hover_guard.on_row_hover(idx, entered) {
+            if !entered && self.pointer_hovered_index == Some(idx) {
+                self.pointer_hovered_index = None;
+                cx.notify();
+            }
+            return;
+        }
+        let (next_active, next_pointer) =
+            next_hover_state(self.active_index, self.pointer_hovered_index, idx, entered);
+        let active_changed = self.active_index != next_active;
+        let pointer_changed = self.pointer_hovered_index != next_pointer;
+        if !active_changed && !pointer_changed {
+            return;
+        }
+        self.active_index = next_active;
+        self.pointer_hovered_index = next_pointer;
+
+        if !self.is_slim && !self.is_editing_inline() {
+            if active_changed {
+                self.load_preview_entry();
+            }
+        } else if self.is_slim {
+            let hover_req =
+                next_pointer.and_then(|ix| self.hover_preview_request_for_index(ix, false));
+            (self.on_request)(PanelRequest::HoverPreview(hover_req));
+        }
+        cx.notify();
     }
 
     fn select_index(&mut self, index: usize, cx: &mut Context<'_, Self>) {
@@ -1376,9 +1619,9 @@ impl HistoryPanel {
                 if !self.rows.is_empty() {
                     let next = match self.active_index {
                         Some(cur) => cur.saturating_sub(1),
-                        None => self.rows.len() - 1,
+                        None => 0,
                     };
-                    self.select_index(next, cx);
+                    self.navigate_keyboard_to(next, cx);
                 }
                 cx.stop_propagation();
             }
@@ -1394,14 +1637,14 @@ impl HistoryPanel {
                         Some(cur) => (cur + 1).min(self.rows.len() - 1),
                         None => 0,
                     };
-                    self.select_index(next, cx);
+                    self.navigate_keyboard_to(next, cx);
                 }
                 cx.stop_propagation();
             }
             "pageup" => {
                 if !self.rows.is_empty() {
                     let next = self.active_index.unwrap_or(0).saturating_sub(7);
-                    self.select_index(next, cx);
+                    self.navigate_keyboard_to(next, cx);
                 }
                 cx.stop_propagation();
             }
@@ -1414,20 +1657,20 @@ impl HistoryPanel {
                         let _ = self.maybe_load_more(cx);
                     }
                     let next = (self.active_index.unwrap_or(0) + 7).min(self.rows.len() - 1);
-                    self.select_index(next, cx);
+                    self.navigate_keyboard_to(next, cx);
                 }
                 cx.stop_propagation();
             }
             "home" if self.search_query.is_empty() && !secondary => {
                 if !self.rows.is_empty() {
-                    self.select_index(0, cx);
+                    self.navigate_keyboard_to(0, cx);
                 }
                 cx.stop_propagation();
             }
             "end" if self.search_query.is_empty() && !secondary => {
                 if !self.rows.is_empty() {
                     let _ = self.maybe_load_more(cx);
-                    self.select_index(self.rows.len() - 1, cx);
+                    self.navigate_keyboard_to(self.rows.len() - 1, cx);
                 }
                 cx.stop_propagation();
             }
@@ -1445,12 +1688,14 @@ impl HistoryPanel {
                 if self.active_group.is_some() {
                     self.active_group = None;
                     self.fetch_limit = INITIAL_FETCH_LIMIT;
+                    self.hover_guard.arm();
                     self.refresh_items_with_scroll(cx, true);
                 } else if !self.search_query.is_empty() {
                     self.search_query.clear();
                     self.fetch_limit = INITIAL_FETCH_LIMIT;
                     self.search_input
                         .update(cx, |state, cx| state.set_value("", window, cx));
+                    self.hover_guard.arm();
                     self.refresh_items_with_scroll(cx, true);
                 } else {
                     (self.on_request)(PanelRequest::HideWindow);
@@ -1738,6 +1983,17 @@ impl Render for HistoryPanel {
             .id("clipboardx-history-root")
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if is_blind_dragging() {
+                    return;
+                }
+                if let Some(Some(pending_ix)) = this
+                    .hover_guard
+                    .on_mouse_move(f32::from(ev.position.x), f32::from(ev.position.y))
+                {
+                    this.apply_row_hover(pending_ix, true, cx);
+                }
+            }))
             .relative()
             .size_full()
             .font_family(ui_font_family())
@@ -1937,6 +2193,7 @@ impl Render for HistoryPanel {
                                             return;
                                         }
                                         if !is_blind_dragging()
+                                            && !this.hover_guard.is_suppressed()
                                             && this.active_tab != tab
                                             && !this.is_editing_inline()
                                         {
@@ -2116,40 +2373,7 @@ impl Render for HistoryPanel {
                                     let on_hover: RowHoverCb =
                                         Rc::new(move |idx, entered, cx: &mut App| {
                                             let _ = weak_hov.update(cx, |panel, cx| {
-                                                if panel.context_menu.is_some() {
-                                                    return;
-                                                }
-                                                let (next_active, next_pointer) = next_hover_state(
-                                                    panel.active_index,
-                                                    panel.pointer_hovered_index,
-                                                    idx,
-                                                    entered,
-                                                );
-                                                let active_changed =
-                                                    panel.active_index != next_active;
-                                                let pointer_changed =
-                                                    panel.pointer_hovered_index != next_pointer;
-                                                if !active_changed && !pointer_changed {
-                                                    return;
-                                                }
-                                                panel.active_index = next_active;
-                                                panel.pointer_hovered_index = next_pointer;
-
-                                                if !panel.is_slim && !panel.is_editing_inline() {
-                                                    if active_changed {
-                                                        panel.load_preview_entry();
-                                                    }
-                                                } else if panel.is_slim {
-                                                    let hover_req = next_pointer.and_then(|ix| {
-                                                        panel.hover_preview_request_for_index(
-                                                            ix, false,
-                                                        )
-                                                    });
-                                                    (panel.on_request)(PanelRequest::HoverPreview(
-                                                        hover_req,
-                                                    ));
-                                                }
-                                                cx.notify();
+                                                panel.apply_row_hover(idx, entered, cx);
                                             });
                                         });
 
@@ -4500,6 +4724,116 @@ mod tests {
         // Leave row 4: active remains pinned on 4
         let (active, ptr) = next_hover_state(active, ptr, 4, false);
         assert_eq!((active, ptr), (Some(4), None));
+    }
+
+    #[test]
+    fn pointer_hover_guard_blocks_stationary_cursor_and_replays_on_real_motion() {
+        let mut guard = PointerHoverGuard::armed();
+        assert!(guard.is_suppressed());
+
+        // Window pops up under stationary cursor at row 3: hover enter must be suppressed.
+        assert!(!guard.on_row_hover(3, true));
+        assert_eq!(guard.pointer_row(), Some(3));
+
+        // Synthetic WM_MOUSEMOVE on window show establishes anchor without unlocking.
+        assert_eq!(guard.on_mouse_move(120.0, 180.0), None);
+        assert!(guard.is_suppressed());
+
+        // Sub-threshold jitter (< 4px) stays suppressed.
+        assert_eq!(guard.on_mouse_move(122.0, 181.0), None);
+        assert!(guard.is_suppressed());
+
+        // Genuine pointer motion (>= 4px) unlocks and replays row 3 immediately.
+        assert_eq!(guard.on_mouse_move(125.0, 180.0), Some(Some(3)));
+        assert!(!guard.is_suppressed());
+
+        // Once unlocked, subsequent row hover events pass straight through.
+        assert!(guard.on_row_hover(4, true));
+
+        // Keyboard navigation re-arms the guard while keeping tracked pointer row.
+        guard.arm();
+        assert!(guard.is_suppressed());
+        assert_eq!(guard.pointer_row(), Some(4));
+
+        // Leaving row 4 while suppressed clears pending replay so moving in preview pane stays clean.
+        assert!(!guard.on_row_hover(4, false));
+        assert_eq!(guard.on_mouse_move(200.0, 180.0), None);
+        assert_eq!(guard.on_mouse_move(210.0, 180.0), Some(None));
+
+        // Fresh invocation clears any stale pointer row.
+        assert!(guard.on_row_hover(2, true));
+        guard.arm_fresh();
+        assert!(guard.is_suppressed());
+        assert_eq!(guard.pointer_row(), None);
+    }
+
+    #[test]
+    fn refreshed_active_index_follows_item_id_and_resets_on_invocation() {
+        let keys = [
+            RowKey::Clip(ClipItemId(30)),
+            RowKey::Clip(ClipItemId(20)),
+            RowKey::Clip(ClipItemId(10)),
+        ];
+
+        // Empty list always clears selection.
+        assert_eq!(
+            resolve_refreshed_active_index(&[], Some(0), Some(RowKey::Clip(ClipItemId(30))), false),
+            None
+        );
+
+        // Fresh invocation / filter reset always jumps to row 0.
+        assert_eq!(
+            resolve_refreshed_active_index(
+                &keys,
+                Some(2),
+                Some(RowKey::Clip(ClipItemId(10))),
+                true
+            ),
+            Some(0)
+        );
+
+        // New clip prepended at index 0: item 20 moved from index 0 -> 1, highlight follows ID.
+        assert_eq!(
+            resolve_refreshed_active_index(
+                &keys,
+                Some(0),
+                Some(RowKey::Clip(ClipItemId(20))),
+                false
+            ),
+            Some(1)
+        );
+
+        // Deleted item missing from new list: stay at same slot (clamped to tail).
+        assert_eq!(
+            resolve_refreshed_active_index(
+                &keys,
+                Some(1),
+                Some(RowKey::Clip(ClipItemId(99))),
+                false
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_refreshed_active_index(
+                &keys,
+                Some(5),
+                Some(RowKey::Clip(ClipItemId(99))),
+                false
+            ),
+            Some(2)
+        );
+
+        // Vault entries are tracked by VaultEntryId as well.
+        let mixed = [RowKey::Vault(VaultEntryId(7)), RowKey::Clip(ClipItemId(30))];
+        assert_eq!(
+            resolve_refreshed_active_index(
+                &mixed,
+                Some(1),
+                Some(RowKey::Vault(VaultEntryId(7))),
+                false
+            ),
+            Some(0)
+        );
     }
 
     #[test]

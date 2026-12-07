@@ -1933,16 +1933,17 @@ impl AppWorkspaceView {
             // Step 1: Pre-commit FullPanel stage and exact `(from_x, from_y)` morph into memory
             // before calling `SetWindowPos`, so the first painted frame at the new window size
             // matches the capsule's exact screen coordinates with 0.0px shift.
-            let _ = win_handle.update(cx, |_, _, cx| {
+            let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |ws, cx| {
                     ws.pending_stage_transition = false;
                     ws.frame_scheduled = false;
                     ws.stage = FloatingStage::FullPanel;
-                    ws.history.update(cx, |h, cx| h.set_drawer_morph(None, cx));
-                    if ws.history_snapshot_dirty {
-                        ws.history_snapshot_dirty = false;
-                        ws.history.update(cx, |h, cx| h.refresh_items(cx));
-                    }
+                    let dirty = ws.history_snapshot_dirty;
+                    ws.history_snapshot_dirty = false;
+                    ws.history.update(cx, |h, cx| {
+                        h.set_drawer_morph(None, cx);
+                        h.prepare_for_invocation(dirty, window, cx);
+                    });
                     if animate_expand {
                         ws.shell_morph = Some(ShellMorphAnim {
                             from_x,
@@ -1998,9 +1999,12 @@ impl AppWorkspaceView {
                     if let Some(morph) = ws.shell_morph.as_mut() {
                         morph.started_at = Some(Instant::now());
                     }
-                    if !from_hover {
-                        ws.history.update(cx, |h, cx| h.focus_search(window, cx));
-                    }
+                    ws.history.update(cx, |h, cx| {
+                        h.arm_pointer_hover_guard();
+                        if !from_hover && !h.has_hotkey_repeat_guard() {
+                            h.focus_search(window, cx);
+                        }
+                    });
                     ws.schedule_animation_frame(window, cx);
                     cx.notify();
                 });
@@ -3702,9 +3706,15 @@ impl ShellController {
                     is_pinned = ws.is_window_pinned();
                     was_capsule_standby = ws.stage != FloatingStage::FullPanel;
                     ws.restore_full_panel(true, false, anchor_at_capsule, window, cx);
-                    if ws.history_snapshot_dirty && !was_capsule_standby {
+                    if !was_capsule_standby {
+                        let dirty = ws.history_snapshot_dirty;
                         ws.history_snapshot_dirty = false;
-                        ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                        ws.history.update(cx, |h, cx| {
+                            h.prepare_for_invocation(dirty, window, cx);
+                            if !h.has_hotkey_repeat_guard() {
+                                h.focus_search(window, cx);
+                            }
+                        });
                     }
                 });
                 remember_own_window_hwnd();
@@ -3914,7 +3924,10 @@ impl ShellController {
                         }
 
                         if still_full_panel {
-                            let _ = reveal_handle.update(cx, |_, window, _| {
+                            let _ = reveal_handle.update(cx, |_, window, cx| {
+                                reveal_view.update(cx, |ws, cx| {
+                                    ws.history.update(cx, |h, _| h.arm_pointer_hover_guard());
+                                });
                                 window.refresh();
                             });
                             bring_own_window_to_front(keep_topmost);
@@ -4234,7 +4247,10 @@ impl ShellController {
                             ws.history_snapshot_dirty = false;
                             ws.history.update(cx, |h, cx| h.refresh_items(cx));
                         }
-                        ws.history.update(cx, |h, cx| h.focus_search(window, cx));
+                        ws.history.update(cx, |h, cx| {
+                            h.arm_pointer_hover_guard();
+                            h.focus_search(window, cx);
+                        });
                         cx.notify();
                     });
                     window.refresh();
