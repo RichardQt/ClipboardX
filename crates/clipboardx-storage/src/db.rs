@@ -171,10 +171,6 @@ impl HistoryStore {
         exclude_favorites: bool,
         limit: usize,
     ) -> Result<Vec<SearchCandidate>, StorageError> {
-        if tab == FilterTab::Accounts {
-            return Ok(Vec::new());
-        }
-
         let conn = self.lock_conn()?;
         let trimmed = query.trim();
         let primary =
@@ -201,7 +197,7 @@ impl HistoryStore {
         let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
 
         match tab {
-            FilterTab::All | FilterTab::Accounts => {}
+            FilterTab::All => {}
             FilterTab::Text => clauses.push("(c.kind = 'text' OR c.kind = 'rich_text')".to_owned()),
             FilterTab::Image => clauses.push("c.kind = 'image'".to_owned()),
             FilterTab::Code => {

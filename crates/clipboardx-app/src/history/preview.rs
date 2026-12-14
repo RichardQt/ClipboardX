@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
-use crate::icons::kit_icon;
+use crate::icons::{brand_app_icon, kit_icon};
 use crate::selectable_text::{
     SelectionChangeCallback, TextSelectionState, selectable_text_element,
 };
@@ -279,27 +279,25 @@ pub fn render_preview_card(
         };
         return div()
             .size_full()
-            .rounded(px(12.0))
+            .rounded(px(clipboardx_model::LayoutSpec::RIGHT_SURFACE_RADIUS))
             .bg(palette.bg_surface)
+            .shadow(palette.card_shadow())
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .px(px(24.0))
             .child(
                 div()
-                    .size(px(36.0))
-                    .rounded(px(10.0))
+                    .size(px(48.0))
+                    .rounded(px(13.0))
                     .bg(palette.bg_elevated)
+                    .shadow(palette.card_shadow())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .font_family(mono_font_family())
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(palette.accent_blue)
-                    .child("CX"),
+                    .child(brand_app_icon(28.0)),
             )
             .child(
                 div()
@@ -311,6 +309,7 @@ pub fn render_preview_card(
             .child(
                 div()
                     .text_size(px(11.0))
+                    .line_height(px(16.0))
                     .text_color(palette.text_muted)
                     .text_center()
                     .child(hint_text),
@@ -354,6 +353,7 @@ pub fn render_preview_card(
         .size_full()
         .rounded(px(clipboardx_model::LayoutSpec::RIGHT_SURFACE_RADIUS))
         .bg(palette.bg_surface)
+        .shadow(palette.card_shadow())
         .overflow_hidden()
         .pt(px(14.0))
         .px(px(16.0))
@@ -485,12 +485,12 @@ fn render_color_main(
                 .id(row_key)
                 .cursor_pointer()
                 .w_full()
-                .h(px(27.0))
-                .rounded(px(7.0))
+                .h(px(29.0))
+                .rounded(px(7.5))
                 .bg(if show_copied {
                     palette.accent_green_soft
                 } else if is_first {
-                    palette.bg_elevated
+                    palette.bg_code
                 } else {
                     gpui_kit::transparent_black()
                 })
@@ -498,10 +498,10 @@ fn render_color_main(
                     if show_copied {
                         s
                     } else {
-                        s.bg(palette.bg_elevated)
+                        s.bg(palette.bg_hover)
                     }
                 })
-                .px(px(10.0))
+                .px(px(10.5))
                 .on_click(move |_, _, cx| cb(row_key_click.clone(), val_copy.clone(), cx))
                 .flex()
                 .items_center()
@@ -562,9 +562,10 @@ fn render_color_main(
         .child(
             div()
                 .w_full()
-                .h(px(86.0))
-                .rounded(px(10.0))
+                .h(px(90.0))
+                .rounded(px(11.0))
                 .bg(swatch_bg)
+                .shadow(palette.card_shadow())
                 .px(px(14.0))
                 .py(px(12.0))
                 .flex()
@@ -1739,22 +1740,22 @@ fn render_code_main(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .rounded(px(9.0))
+                .rounded(px(9.5))
                 .bg(palette.bg_code)
-                .px(px(10.0))
-                .py(px(9.0))
+                .px(px(11.5))
+                .py(px(10.0))
                 .overflow_y_scroll()
                 .flex()
                 .items_start()
-                .gap(px(9.0))
+                .gap(px(10.0))
                 .child(
                     div()
                         .w(px((gutter_w * ui_scale).round()))
                         .flex_shrink_0()
                         .font_family(mono_font_family())
                         .text_size(px(spx(ui_scale, 10.0)))
-                        .line_height(px(spx(ui_scale, 16.0)))
-                        .text_color(palette.text_muted)
+                        .line_height(px(spx(ui_scale, 16.5)))
+                        .text_color(palette.text_muted.opacity(0.68))
                         .text_right()
                         .child(line_numbers),
                 )
@@ -1764,7 +1765,7 @@ fn render_code_main(
                         .min_w_0()
                         .font_family(mono_font_family())
                         .text_size(px(spx(ui_scale, 11.0)))
-                        .line_height(px(spx(ui_scale, 16.0)))
+                        .line_height(px(spx(ui_scale, 16.5)))
                         .text_color(palette.text_primary)
                         .child(selectable_text_element(
                             "preview-sel-code",
@@ -1903,13 +1904,13 @@ fn render_plain_text_main(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .rounded(px(8.0))
+                .rounded(px(9.5))
                 .bg(palette.bg_code)
-                .px(px(10.0))
-                .py(px(9.0))
+                .px(px(12.0))
+                .py(px(10.0))
                 .overflow_y_scroll()
                 .text_size(px(spx(ui_scale, 12.0)))
-                .line_height(px(spx(ui_scale, 18.0)))
+                .line_height(px(spx(ui_scale, 18.5)))
                 .text_color(palette.text_primary)
                 .child(selectable_text_element(
                     "preview-sel-plain",
@@ -2310,12 +2311,28 @@ fn render_clean_action_bar(
                     div()
                         .id("preview-act-favorite")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
+                        .px(px(7.5))
+                        .py(px(4.5))
+                        .rounded(px(6.5))
+                        .bg(if is_pinned {
+                            palette.accent_amber_soft
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| {
+                            if is_pinned {
+                                s.bg(palette.accent_amber_soft_hover())
+                            } else {
+                                s.bg(palette.bg_elevated).text_color(palette.text_primary)
+                            }
+                        })
                         .text_size(px(11.0))
                         .line_height(px(14.0))
+                        .font_weight(if is_pinned {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(if is_pinned {
                             palette.accent_amber
                         } else {
@@ -2332,9 +2349,9 @@ fn render_clean_action_bar(
                     div()
                         .id("preview-act-alias")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
+                        .px(px(7.5))
+                        .py(px(4.5))
+                        .rounded(px(6.5))
                         .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
                         .text_size(px(11.0))
                         .line_height(px(14.0))
@@ -2350,9 +2367,9 @@ fn render_clean_action_bar(
                     div()
                         .id("preview-act-group")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
+                        .px(px(7.5))
+                        .py(px(4.5))
+                        .rounded(px(6.5))
                         .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
                         .text_size(px(11.0))
                         .line_height(px(14.0))
@@ -2369,9 +2386,9 @@ fn render_clean_action_bar(
                         div()
                             .id("preview-act-edit")
                             .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
+                            .px(px(7.5))
+                            .py(px(4.5))
+                            .rounded(px(6.5))
                             .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
                             .text_size(px(11.0))
                             .line_height(px(14.0))
@@ -2384,10 +2401,10 @@ fn render_clean_action_bar(
                     div()
                         .id("preview-act-del")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(palette.bg_elevated).text_color(palette.accent_red))
+                        .px(px(7.5))
+                        .py(px(4.5))
+                        .rounded(px(6.5))
+                        .hover(|s| s.bg(palette.accent_red_soft()).text_color(palette.accent_red))
                         .text_size(px(11.0))
                         .line_height(px(14.0))
                         .text_color(palette.text_muted)
@@ -2408,10 +2425,10 @@ fn render_clean_action_bar(
                             .id("preview-act-open-url")
                             .cursor_pointer()
                             .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
+                            .py(px(5.5))
+                            .rounded(px(7.5))
                             .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
+                            .hover(|s| s.bg(palette.bg_hover).text_color(palette.text_primary))
                             .text_size(px(11.0))
                             .line_height(px(15.0))
                             .text_color(palette.text_secondary)
@@ -2425,10 +2442,10 @@ fn render_clean_action_bar(
                             .id("preview-act-paste-plain")
                             .cursor_pointer()
                             .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
+                            .py(px(5.5))
+                            .rounded(px(7.5))
                             .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
+                            .hover(|s| s.bg(palette.bg_hover).text_color(palette.text_primary))
                             .text_size(px(11.0))
                             .line_height(px(15.0))
                             .text_color(palette.text_secondary)
@@ -2442,8 +2459,8 @@ fn render_clean_action_bar(
                         .cursor_pointer()
                         .flex_shrink_0()
                         .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
+                        .py(px(5.5))
+                        .rounded(px(7.5))
                         .bg(palette.accent_blue_soft)
                         .hover(|s| s.bg(palette.accent_blue_soft_hover()))
                         .text_size(px(act_font))
@@ -2459,15 +2476,31 @@ fn render_clean_action_bar(
                         .cursor_pointer()
                         .flex_shrink_0()
                         .px(px(spx(ui_scale, 13.0)))
-                        .py(px(spx(ui_scale, 5.0)))
-                        .rounded(px(7.0))
+                        .py(px(spx(ui_scale, 5.5)))
+                        .rounded(px(7.5))
                         .bg(palette.accent_blue)
-                        .text_size(px(act_font))
-                        .line_height(px(act_lh))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_on_primary)
+                        .hover(|s| s.bg(palette.accent_blue_hover()))
+                        .shadow(palette.primary_cta_shadow())
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
                         .on_click(move |_, _, _| on_paste(id, false))
-                        .child(t!("footer.paste_now").to_string()),
+                        .child(
+                            div()
+                                .text_size(px(act_font))
+                                .line_height(px(act_lh))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_on_primary)
+                                .child(t!("footer.paste_now").to_string()),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(px(spx(ui_scale, 9.5)))
+                                .line_height(px(spx(ui_scale, 12.0)))
+                                .text_color(palette.accent_on_primary.opacity(0.78))
+                                .child("↵"),
+                        ),
                 ),
         )
         .into_any_element()

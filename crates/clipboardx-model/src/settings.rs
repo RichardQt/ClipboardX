@@ -126,7 +126,6 @@ pub enum SettingsTab {
     #[default]
     General,
     Appearance,
-    VaultPrivacy,
     StorageBackup,
     OcrPlugins,
     AboutUpdates,
@@ -136,7 +135,6 @@ impl SettingsTab {
     pub const ALL: &'static [Self] = &[
         Self::General,
         Self::Appearance,
-        Self::VaultPrivacy,
         Self::StorageBackup,
         Self::OcrPlugins,
         Self::AboutUpdates,
@@ -146,7 +144,6 @@ impl SettingsTab {
         match self {
             Self::General => "settings.nav.general",
             Self::Appearance => "settings.nav.appearance",
-            Self::VaultPrivacy => "settings.nav.vault_privacy",
             Self::StorageBackup => "settings.nav.storage_backup",
             Self::OcrPlugins => "settings.nav.ocr_plugins",
             Self::AboutUpdates => "settings.nav.about_updates",

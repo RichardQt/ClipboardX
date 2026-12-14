@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clipboardx_core::service::format_bytes;
-use clipboardx_model::{AppConfig, ClipItem, ClipKind, SmartSubtype, VaultEntry};
+use clipboardx_model::{AppConfig, ClipItem, ClipKind, SmartSubtype};
 use clipboardx_platform::{
     open_external_url, reveal_file_in_os, set_hover_preview_resize_dragging,
     update_hover_preview_card_height,
@@ -71,109 +71,101 @@ pub fn compute_hover_image_geometry(orig_w: u32, orig_h: u32) -> HoverCardGeomet
     }
 }
 
-/// Computes the adaptive card dimensions for any clipboard item or unlocked vault entry.
+/// Computes the adaptive card dimensions for any clipboard item.
 pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry {
-    match content {
-        HoverPreviewContent::Clip {
-            item,
-            prepared,
-            image,
-            image_orig_dims,
-        } => match item.summary.kind {
-            ClipKind::Image => {
-                if item.summary.ocr_text.trim().is_empty() {
-                    let (w, h) = *image_orig_dims;
-                    compute_hover_image_geometry(w, h)
-                } else {
-                    HoverCardGeometry {
-                        card_w: 308.0,
-                        card_h: 240.0,
-                    }
+    let HoverPreviewContent::Clip {
+        item,
+        prepared,
+        image,
+        image_orig_dims,
+    } = content;
+    match item.summary.kind {
+        ClipKind::Image => {
+            if item.summary.ocr_text.trim().is_empty() {
+                let (w, h) = *image_orig_dims;
+                compute_hover_image_geometry(w, h)
+            } else {
+                HoverCardGeometry {
+                    card_w: 308.0,
+                    card_h: 240.0,
                 }
             }
-            ClipKind::Files => {
-                let rows = prepared.file_entries.len().clamp(1, 5) as f32;
-                let h = (60.0 + rows * 31.0).clamp(104.0, 240.0);
+        }
+        ClipKind::Files => {
+            let rows = prepared.file_entries.len().clamp(1, 5) as f32;
+            let h = (60.0 + rows * 31.0).clamp(104.0, 240.0);
+            HoverCardGeometry {
+                card_w: 320.0,
+                card_h: h,
+            }
+        }
+        ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
+            SmartSubtype::Color => HoverCardGeometry {
+                card_w: 296.0,
+                card_h: 186.0,
+            },
+            SmartSubtype::Url => {
+                let param_rows = prepared
+                    .url_parts
+                    .as_ref()
+                    .map_or(0, |p| p.params.len())
+                    .min(4) as f32;
+                let h = if param_rows == 0.0 {
+                    136.0
+                } else {
+                    (144.0 + param_rows * 26.0).clamp(172.0, 252.0)
+                };
                 HoverCardGeometry {
                     card_w: 320.0,
                     card_h: h,
                 }
             }
-            ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
-                SmartSubtype::Color => HoverCardGeometry {
-                    card_w: 296.0,
-                    card_h: 186.0,
-                },
-                SmartSubtype::Url => {
-                    let param_rows = prepared
-                        .url_parts
-                        .as_ref()
-                        .map_or(0, |p| p.params.len())
-                        .min(4) as f32;
-                    let h = if param_rows == 0.0 {
-                        136.0
-                    } else {
-                        (144.0 + param_rows * 26.0).clamp(172.0, 252.0)
-                    };
-                    HoverCardGeometry {
-                        card_w: 320.0,
-                        card_h: h,
-                    }
-                }
-                SmartSubtype::Jwt => HoverCardGeometry {
-                    card_w: 332.0,
-                    card_h: 236.0,
-                },
-                SmartSubtype::Timestamp => HoverCardGeometry {
-                    card_w: 308.0,
-                    card_h: 176.0,
-                },
-                SmartSubtype::Base64 => {
-                    if image.is_some() {
-                        HoverCardGeometry {
-                            card_w: 280.0,
-                            card_h: 204.0,
-                        }
-                    } else {
-                        HoverCardGeometry {
-                            card_w: 320.0,
-                            card_h: 196.0,
-                        }
-                    }
-                }
-                SmartSubtype::Json | SmartSubtype::Code => {
-                    let lines = prepared.code_total_lines.clamp(3, 11) as f32;
-                    let h = (70.0 + lines * 16.5).round().clamp(120.0, 262.0);
-                    HoverCardGeometry {
-                        card_w: 340.0,
-                        card_h: h,
-                    }
-                }
-                SmartSubtype::Plain => {
-                    let est_wrapped = (prepared.char_count / 28).max(prepared.line_count);
-                    let lines = est_wrapped.clamp(2, 10) as f32;
-                    let rtf_extra = if item.summary.kind == ClipKind::RichText {
-                        6.0
-                    } else {
-                        0.0
-                    };
-                    let h = (66.0 + lines * 18.0 + rtf_extra)
-                        .round()
-                        .clamp(104.0, 252.0);
-                    HoverCardGeometry {
-                        card_w: 320.0,
-                        card_h: h,
-                    }
-                }
+            SmartSubtype::Jwt => HoverCardGeometry {
+                card_w: 332.0,
+                card_h: 236.0,
             },
-        },
-        HoverPreviewContent::Vault(entry) => {
-            let has_note = !entry.note.trim().is_empty();
-            HoverCardGeometry {
-                card_w: 296.0,
-                card_h: if has_note { 178.0 } else { 148.0 },
+            SmartSubtype::Timestamp => HoverCardGeometry {
+                card_w: 308.0,
+                card_h: 176.0,
+            },
+            SmartSubtype::Base64 => {
+                if image.is_some() {
+                    HoverCardGeometry {
+                        card_w: 280.0,
+                        card_h: 204.0,
+                    }
+                } else {
+                    HoverCardGeometry {
+                        card_w: 320.0,
+                        card_h: 196.0,
+                    }
+                }
             }
-        }
+            SmartSubtype::Json | SmartSubtype::Code => {
+                let lines = prepared.code_total_lines.clamp(3, 11) as f32;
+                let h = (70.0 + lines * 16.5).round().clamp(120.0, 262.0);
+                HoverCardGeometry {
+                    card_w: 340.0,
+                    card_h: h,
+                }
+            }
+            SmartSubtype::Plain => {
+                let est_wrapped = (prepared.char_count / 28).max(prepared.line_count);
+                let lines = est_wrapped.clamp(2, 10) as f32;
+                let rtf_extra = if item.summary.kind == ClipKind::RichText {
+                    6.0
+                } else {
+                    0.0
+                };
+                let h = (66.0 + lines * 18.0 + rtf_extra)
+                    .round()
+                    .clamp(104.0, 252.0);
+                HoverCardGeometry {
+                    card_w: 320.0,
+                    card_h: h,
+                }
+            }
+        },
     }
 }
 
@@ -211,7 +203,6 @@ pub enum HoverPreviewContent {
         image: Option<Arc<Image>>,
         image_orig_dims: (u32, u32),
     },
-    Vault(Rc<VaultEntry>),
 }
 
 /// Complete render specification passed to `HoverPreviewPopupView`.
@@ -375,51 +366,45 @@ impl HoverPreviewPopupView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        match &self.spec.content.clone() {
-            HoverPreviewContent::Clip {
-                item,
-                prepared,
-                image,
-                image_orig_dims,
-            } => {
-                // Full-bleed borderless image card when there is no OCR text.
-                if item.summary.kind == ClipKind::Image && item.summary.ocr_text.trim().is_empty() {
-                    if let Some(decoded) = image {
-                        return img(ImageSource::Image(Arc::clone(decoded)))
-                            .size_full()
-                            .rounded(px(HOVER_CARD_RADIUS))
-                            .object_fit(ObjectFit::Cover)
-                            .into_any_element();
-                    }
-                    let (w, h) = *image_orig_dims;
-                    return div()
-                        .size_full()
-                        .rounded(px(HOVER_CARD_RADIUS))
-                        .bg(palette.bg_surface)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .text_color(palette.text_muted)
-                        .child(format!("PNG {w} × {h}"))
-                        .into_any_element();
-                }
-
-                self.render_structured_clip_card(
-                    item,
-                    prepared,
-                    image.clone(),
-                    *image_orig_dims,
-                    copied_key,
-                    palette,
-                    cx,
-                )
+        let HoverPreviewContent::Clip {
+            item,
+            prepared,
+            image,
+            image_orig_dims,
+        } = self.spec.content.clone();
+        // Full-bleed borderless image card when there is no OCR text.
+        if item.summary.kind == ClipKind::Image && item.summary.ocr_text.trim().is_empty() {
+            if let Some(decoded) = image {
+                return img(ImageSource::Image(Arc::clone(&decoded)))
+                    .size_full()
+                    .rounded(px(HOVER_CARD_RADIUS))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element();
             }
-            HoverPreviewContent::Vault(entry) => {
-                self.render_vault_hover_card(entry, copied_key, palette, cx)
-            }
+            let (w, h) = image_orig_dims;
+            return div()
+                .size_full()
+                .rounded(px(HOVER_CARD_RADIUS))
+                .bg(palette.bg_surface)
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(mono_font_family())
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .child(format!("PNG {w} × {h}"))
+                .into_any_element();
         }
+
+        self.render_structured_clip_card(
+            &item,
+            &prepared,
+            image,
+            image_orig_dims,
+            copied_key,
+            palette,
+            cx,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1511,147 +1496,6 @@ impl HoverPreviewPopupView {
             },
         }
     }
-
-    fn render_vault_hover_card(
-        &self,
-        entry: &VaultEntry,
-        copied_key: Option<&str>,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let user_copy_chip = self.copy_micro_chip(
-            "hov-vault-user",
-            &t!("preview.copy"),
-            entry.username.clone(),
-            copied_key,
-            palette,
-            cx,
-        );
-        let note_trimmed = entry.note.trim();
-        let seq_text = if entry.auto_submit {
-            "User → Tab → Pass → Enter"
-        } else {
-            "User → Tab → Pass"
-        };
-
-        div()
-            .size_full()
-            .rounded(px(HOVER_CARD_RADIUS))
-            .font_family(ui_font_family())
-            .text_color(palette.text_primary)
-            .pt(px(10.0))
-            .px(px(11.0))
-            .pb(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.5))
-            .overflow_hidden()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .size(px(7.0))
-                                    .rounded(px(999.0))
-                                    .flex_shrink_0()
-                                    .bg(palette.accent_amber),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(ui_weight_bold())
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(entry.title.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(4.0))
-                            .bg(palette.accent_amber_soft)
-                            .font_family(mono_font_family())
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(palette.accent_amber)
-                            .child("VAULT"),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(7.5))
-                    .bg(palette.bg_code)
-                    .px(px(9.0))
-                    .py(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_family(mono_font_family())
-                            .text_size(px(11.0))
-                            .text_color(palette.text_primary)
-                            .truncate()
-                            .child(entry.username.clone()),
-                    )
-                    .child(user_copy_chip),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(7.5))
-                    .bg(palette.bg_code)
-                    .px(px(9.0))
-                    .py(px(5.5))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(px(11.0))
-                            .text_color(palette.text_muted)
-                            .child("••••••••••••"),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(px(9.5))
-                            .text_color(palette.accent_blue)
-                            .child(seq_text),
-                    ),
-            )
-            .when(!note_trimmed.is_empty(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px(px(2.0))
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .child(note_trimmed.to_owned()),
-                )
-            })
-            .into_any_element()
-    }
 }
 
 impl Render for HoverPreviewPopupView {
@@ -1755,12 +1599,18 @@ impl Render for HoverPreviewPopupView {
                     .h(px(geom.card_h))
                     .opacity(cur_opacity)
                     .rounded(px(HOVER_CARD_RADIUS))
-                    .bg(palette.bg_surface)
-                    .shadow(palette.window_shadows())
+                    .when(resizable, |el| el.p(px(1.0)).bg(palette.surface_rim_bg()))
+                    .when(!resizable, |el| el.bg(palette.bg_surface))
+                    .shadow(palette.popover_shadows())
                     .child(
                         div()
                             .size_full()
-                            .rounded(px(HOVER_CARD_RADIUS))
+                            .rounded(px(if resizable {
+                                HOVER_CARD_RADIUS - 1.0
+                            } else {
+                                HOVER_CARD_RADIUS
+                            }))
+                            .when(resizable, |el| el.bg(palette.bg_surface))
                             .overflow_hidden()
                             .flex()
                             .flex_col()

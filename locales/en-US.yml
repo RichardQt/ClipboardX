@@ -2,8 +2,8 @@ app:
   name: "ClipboardX"
   tagline: "Cross-platform offline geek clipboard"
 search:
-  placeholder: "Search history / accounts / pinyin / /regex/"
-  placeholder_slim: "Search history / accounts..."
+  placeholder: "Search history / notes / pinyin / /regex/"
+  placeholder_slim: "Search history..."
   count_items: "%{count} items"
   empty_title: "No matching entries"
   empty_hint: "Copy any text, image, code, or files to capture securely offline"

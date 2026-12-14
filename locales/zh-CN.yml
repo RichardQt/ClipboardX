@@ -2,8 +2,8 @@ app:
   name: "ClipboardX"
   tagline: "跨平台离线极客剪贴板"
 search:
-  placeholder: "搜索剪贴板、账号或拼音..."
-  placeholder_slim: "搜索历史 / 账号..."
+  placeholder: "搜索剪贴板、备注或拼音..."
+  placeholder_slim: "搜索历史..."
   count_items: "%{count} 条"
   empty_title: "暂无匹配记录"
   empty_hint: "复制任意文本、图片、代码或文件即可自动安全入库"

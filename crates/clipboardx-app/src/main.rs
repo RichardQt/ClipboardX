@@ -8,7 +8,6 @@ mod settings;
 mod shell;
 mod state;
 mod theme;
-mod vault;
 
 use std::io::{Read, Write};
 

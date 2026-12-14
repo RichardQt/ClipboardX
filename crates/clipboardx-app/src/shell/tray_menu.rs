@@ -125,118 +125,143 @@ impl Render for TrayMenuView {
                     .opacity(p)
                     .font_family(ui_font_family())
                     .rounded(px(12.0))
-                    .bg(palette.bg_surface)
-                    .shadow(palette.window_shadows())
-                    .p(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    // Minimalist brand + live status header (0px borders)
+                    .p(px(1.0))
+                    .bg(palette.surface_rim_bg())
+                    .shadow(palette.popover_shadows())
                     .child(
                         div()
-                            .w_full()
-                            .px(px(8.0))
-                            .pt(px(4.0))
-                            .pb(px(6.0))
+                            .size_full()
+                            .rounded(px(11.0))
+                            .bg(palette.bg_surface)
+                            .p(px(5.0))
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap(px(2.0))
+                            // Minimalist brand + live status header (0px borders)
                             .child(
                                 div()
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .pt(px(4.0))
+                                    .pb(px(6.0))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .child(brand_app_icon(18.0))
+                                    .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
-                                            .line_height(px(14.0))
-                                            .font_weight(ui_weight_bold())
-                                            .text_color(palette.text_primary)
-                                            .child("ClipboardX"),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(brand_app_icon(18.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .line_height(px(14.0))
+                                                    .font_weight(ui_weight_bold())
+                                                    .text_color(palette.text_primary)
+                                                    .child("ClipboardX"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .size(px(10.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(if is_paused {
+                                                        palette.accent_amber_soft
+                                                    } else {
+                                                        palette.accent_green_soft
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .size(px(5.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(status_dot),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .line_height(px(12.0))
+                                                    .text_color(palette.text_muted)
+                                                    .child(status_text),
+                                            ),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(div().size(px(5.5)).rounded(px(999.0)).bg(status_dot))
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .line_height(px(12.0))
-                                            .text_color(palette.text_muted)
-                                            .child(status_text),
-                                    ),
-                            ),
-                    )
-                    .child(tray_menu_row(
-                        TrayRowSpec {
-                            id: "tray-item-show",
-                            icon: AppIcon::Clipboard,
-                            label: &t!("tray.show_hide"),
-                            shortcut: Some(cfg.toggle_hotkey.as_str()),
-                            icon_color: palette.accent_blue,
-                            label_color: palette.text_primary,
-                        },
-                        &palette,
-                        cx.listener(|this, _, window, _| {
-                            this.trigger(TrayAction::ShowOrHide, window);
-                        }),
-                    ))
-                    .child(tray_menu_row(
-                        TrayRowSpec {
-                            id: "tray-item-pause",
-                            icon: AppIcon::Pause,
-                            label: &pause_label,
-                            shortcut: Some(cfg.pause_hotkey.as_str()),
-                            icon_color: if is_paused {
-                                palette.accent_amber
-                            } else {
-                                palette.text_secondary
-                            },
-                            label_color: if is_paused {
-                                palette.accent_amber
-                            } else {
-                                palette.text_primary
-                            },
-                        },
-                        &palette,
-                        cx.listener(|this, _, window, _| {
-                            this.trigger(TrayAction::TogglePause, window);
-                        }),
-                    ))
-                    .child(tray_menu_row(
-                        TrayRowSpec {
-                            id: "tray-item-settings",
-                            icon: AppIcon::Settings,
-                            label: &t!("tray.settings"),
-                            shortcut: None,
-                            icon_color: palette.text_secondary,
-                            label_color: palette.text_primary,
-                        },
-                        &palette,
-                        cx.listener(|this, _, window, _| {
-                            this.trigger(TrayAction::OpenSettings, window);
-                        }),
-                    ))
-                    // Subtle tonal breathing space instead of a 1px divider line
-                    .child(div().h(px(4.0)).w_full())
-                    .child(tray_menu_row(
-                        TrayRowSpec {
-                            id: "tray-item-quit",
-                            icon: AppIcon::Close,
-                            label: &t!("tray.quit"),
-                            shortcut: None,
-                            icon_color: palette.accent_red,
-                            label_color: palette.accent_red,
-                        },
-                        &palette,
-                        cx.listener(|this, _, window, _| {
-                            this.trigger(TrayAction::Quit, window);
-                        }),
-                    )),
+                            .child(tray_menu_row(
+                                TrayRowSpec {
+                                    id: "tray-item-show",
+                                    icon: AppIcon::Clipboard,
+                                    label: &t!("tray.show_hide"),
+                                    shortcut: Some(cfg.toggle_hotkey.as_str()),
+                                    icon_color: palette.accent_blue,
+                                    label_color: palette.text_primary,
+                                },
+                                &palette,
+                                cx.listener(|this, _, window, _| {
+                                    this.trigger(TrayAction::ShowOrHide, window);
+                                }),
+                            ))
+                            .child(tray_menu_row(
+                                TrayRowSpec {
+                                    id: "tray-item-pause",
+                                    icon: AppIcon::Pause,
+                                    label: &pause_label,
+                                    shortcut: Some(cfg.pause_hotkey.as_str()),
+                                    icon_color: if is_paused {
+                                        palette.accent_amber
+                                    } else {
+                                        palette.text_secondary
+                                    },
+                                    label_color: if is_paused {
+                                        palette.accent_amber
+                                    } else {
+                                        palette.text_primary
+                                    },
+                                },
+                                &palette,
+                                cx.listener(|this, _, window, _| {
+                                    this.trigger(TrayAction::TogglePause, window);
+                                }),
+                            ))
+                            .child(tray_menu_row(
+                                TrayRowSpec {
+                                    id: "tray-item-settings",
+                                    icon: AppIcon::Settings,
+                                    label: &t!("tray.settings"),
+                                    shortcut: None,
+                                    icon_color: palette.text_secondary,
+                                    label_color: palette.text_primary,
+                                },
+                                &palette,
+                                cx.listener(|this, _, window, _| {
+                                    this.trigger(TrayAction::OpenSettings, window);
+                                }),
+                            ))
+                            // Subtle tonal breathing space instead of a 1px divider line
+                            .child(div().h(px(4.0)).w_full())
+                            .child(tray_menu_row(
+                                TrayRowSpec {
+                                    id: "tray-item-quit",
+                                    icon: AppIcon::Close,
+                                    label: &t!("tray.quit"),
+                                    shortcut: None,
+                                    icon_color: palette.accent_red,
+                                    label_color: palette.accent_red,
+                                },
+                                &palette,
+                                cx.listener(|this, _, window, _| {
+                                    this.trigger(TrayAction::Quit, window);
+                                }),
+                            )),
+                    ),
             )
     }
 }
@@ -255,14 +280,21 @@ fn tray_menu_row(
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let is_destructive = spec.label_color == palette.accent_red;
     div()
         .id(spec.id)
         .cursor_pointer()
         .w_full()
         .h(px(30.0))
         .px(px(8.0))
-        .rounded(px(8.0))
-        .hover(|s| s.bg(palette.bg_hover))
+        .rounded(px(7.5))
+        .hover(|s| {
+            s.bg(if is_destructive {
+                palette.accent_red_soft()
+            } else {
+                palette.bg_hover
+            })
+        })
         .on_mouse_down(MouseButton::Left, on_click)
         .flex()
         .items_center()

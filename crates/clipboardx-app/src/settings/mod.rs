@@ -5,14 +5,14 @@ use std::time::Duration;
 use clipboardx_core::detect_default_ditto_db_path;
 use clipboardx_model::{
     AppConfig, CapsuleExpandTrigger, ClipboardPayload, HotkeyTriggerMode, LayoutSpec, Locale,
-    PasteActionMode, PlatformBridge, RgbHex, SettingsTab, ThemeId, ThemeMode, VaultUnlockPolicy,
-    WindowBlurBehavior, WindowPopupPosition,
+    PasteActionMode, PlatformBridge, RgbHex, SettingsTab, ThemeId, ThemeMode, WindowBlurBehavior,
+    WindowPopupPosition,
 };
 use clipboardx_ocr::InstalledOcrPlugin;
 use clipboardx_platform::{
     CapturedHotkeyEvent, DesktopSessionDiagnostics, DesktopSessionKind, HotkeyCaptureGuard,
-    is_any_own_window_foreground, is_reserved_system_hotkey, list_running_desktop_apps,
-    open_external_url, reveal_file_in_os, start_hotkey_capture,
+    is_any_own_window_foreground, is_reserved_system_hotkey, open_external_url, reveal_file_in_os,
+    start_hotkey_capture,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -36,7 +36,6 @@ const NOTICES_URL: &str = "https://github.com/RichardQt/ClipboardX/blob/main/LIC
 const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
 const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000, 0];
 const MAX_MB_OPTIONS: &[u64] = &[10, 20, 50, 100];
-const VAULT_TIMEOUT_OPTIONS: &[u32] = &[5, 15, 30, 60];
 const UI_SCALE_PRESETS: &[u16] = &[100, 115, 125, 140];
 const PIN_OPACITY_PRESETS: &[u8] = &[100, 90, 80];
 const CUSTOM_SURFACE_PRESETS: &[&str] = &["#F3F1EC", "#E8F0E8", "#EAEEF3", "#121826", "#1E2025"];
@@ -70,17 +69,10 @@ pub struct SettingsView {
     focus_handle: FocusHandle,
     pub active_tab: SettingsTab,
     palette: ThemePalette,
-    blacklist_input: Entity<InputState>,
-    blacklist_adding: bool,
-    running_apps: Vec<String>,
     recording_hotkey: Option<HotkeySlot>,
     hotkey_capture_guard: Option<HotkeyCaptureGuard>,
     hotkey_capture_epoch: u64,
     hotkey_error: Option<String>,
-    vault_old_pass_input: Entity<InputState>,
-    vault_new_pass_input: Entity<InputState>,
-    vault_pass_changing: bool,
-    vault_pass_status: Option<(String, bool)>,
     cbx_pass_input: Entity<InputState>,
     cbx_pass_expanded: bool,
     storage_status: Option<(String, bool)>,
@@ -115,24 +107,10 @@ impl SettingsView {
         sync_component_theme(&palette, Some(window), cx);
 
         let focus_handle = cx.focus_handle();
-        let blacklist_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t!("settings.vault_privacy.blacklist_placeholder").to_string())
-        });
         let cbx_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder(t!("settings.storage.cbx_pass_placeholder").to_string())
-        });
-        let vault_old_pass_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder("输入当前主密码...")
-        });
-        let vault_new_pass_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder("输入新主密码（至少 4 位）...")
         });
         let init_surface = cfg.custom_surface_hex.clone().unwrap_or_default();
         let init_accent = cfg.custom_accent_hex.clone().unwrap_or_default();
@@ -151,35 +129,6 @@ impl SettingsView {
             st
         });
 
-        let sub = cx.subscribe_in(&blacklist_input, window, |this, state, ev, win, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                let raw = state.read(cx).value().to_string();
-                let trimmed = raw.trim().to_owned();
-                if !trimmed.is_empty() {
-                    this.runtime.update_config(|cfg| {
-                        if !cfg
-                            .app_blacklist
-                            .iter()
-                            .any(|x| x.eq_ignore_ascii_case(&trimmed))
-                        {
-                            cfg.app_blacklist.push(trimmed);
-                        }
-                    });
-                    state.update(cx, |s, cx| s.set_value("", win, cx));
-                    this.blacklist_adding = false;
-                    cx.notify();
-                }
-            }
-        });
-        let sub_vault_pw = cx.subscribe_in(
-            &vault_new_pass_input,
-            window,
-            |this, _state, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.submit_vault_passphrase_change(win, cx);
-                }
-            },
-        );
         let sub_surface_hex =
             cx.subscribe_in(&surface_hex_input, window, |this, _state, ev, win, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -201,17 +150,10 @@ impl SettingsView {
             focus_handle,
             active_tab: SettingsTab::General,
             palette,
-            blacklist_input,
-            blacklist_adding: false,
-            running_apps: Vec::new(),
             recording_hotkey: None,
             hotkey_capture_guard: None,
             hotkey_capture_epoch: 0,
             hotkey_error: None,
-            vault_old_pass_input,
-            vault_new_pass_input,
-            vault_pass_changing: false,
-            vault_pass_status: None,
             cbx_pass_input,
             cbx_pass_expanded: false,
             storage_status: None,
@@ -225,7 +167,7 @@ impl SettingsView {
             surface_hex_input,
             accent_hex_input,
             custom_color_error: None,
-            _subscriptions: vec![sub, sub_vault_pw, sub_surface_hex, sub_accent_hex],
+            _subscriptions: vec![sub_surface_hex, sub_accent_hex],
         }
     }
 
@@ -282,11 +224,8 @@ impl SettingsView {
         self.active_tab = tab;
         self.storage_status = None;
         self.ocr_status = None;
-        self.blacklist_adding = false;
         self.stop_hotkey_recording();
         self.hotkey_error = None;
-        self.vault_pass_changing = false;
-        self.vault_pass_status = None;
         self.refresh_tab_metrics(tab);
         cx.notify();
     }
@@ -315,13 +254,6 @@ impl SettingsView {
     }
 
     pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.blacklist_input.update(cx, |state, cx| {
-            state.set_placeholder(
-                t!("settings.vault_privacy.blacklist_placeholder").to_string(),
-                window,
-                cx,
-            );
-        });
         self.cbx_pass_input.update(cx, |state, cx| {
             state.set_placeholder(
                 t!("settings.storage.cbx_pass_placeholder").to_string(),
@@ -333,71 +265,9 @@ impl SettingsView {
     }
 
     fn has_active_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
-        for input in [
-            &self.blacklist_input,
-            &self.cbx_pass_input,
-            &self.vault_old_pass_input,
-            &self.vault_new_pass_input,
-        ] {
-            if input.update(cx, |s, cx| {
-                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
-            }) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn submit_vault_passphrase_change(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let old_pass =
-            zeroize::Zeroizing::new(self.vault_old_pass_input.read(cx).value().to_string());
-        let new_pass =
-            zeroize::Zeroizing::new(self.vault_new_pass_input.read(cx).value().to_string());
-        if new_pass.len() < 4 {
-            self.vault_pass_status = Some((t!("vault.passphrase_too_short").to_string(), false));
-            cx.notify();
-            return;
-        }
-
-        let has_envelope = self.runtime.vault.has_passphrase_envelope();
-        let res = if has_envelope {
-            self.runtime
-                .vault
-                .change_passphrase(old_pass.as_bytes(), new_pass.as_bytes())
-        } else {
-            let cfg = self.runtime.snapshot_config();
-            let cache_trusted = cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
-            if self
-                .runtime
-                .vault
-                .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
-            {
-                self.runtime
-                    .vault
-                    .attach_passphrase_while_unlocked(new_pass.as_bytes())
-            } else {
-                self.runtime
-                    .vault
-                    .init_with_passphrase(new_pass.as_bytes(), cache_trusted)
-            }
-        };
-
-        match res {
-            Ok(()) => {
-                self.vault_old_pass_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.vault_new_pass_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.vault_pass_changing = false;
-                self.vault_pass_status =
-                    Some((t!("settings.vault_privacy.pass_updated").to_string(), true));
-                self.focus_self(window, cx);
-            }
-            Err(_) => {
-                self.vault_pass_status = Some((t!("vault.wrong_passphrase").to_string(), false));
-            }
-        }
-        cx.notify();
+        self.cbx_pass_input.update(cx, |s, cx| {
+            gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
+        })
     }
 
     fn stop_hotkey_recording(&mut self) {
@@ -571,20 +441,6 @@ impl SettingsView {
         }
 
         if ev.keystroke.key.as_str() == "escape" {
-            if self.blacklist_adding {
-                self.blacklist_adding = false;
-                self.focus_self(window, cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.vault_pass_changing {
-                self.vault_pass_changing = false;
-                self.focus_self(window, cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
             if self.cbx_pass_expanded {
                 self.cbx_pass_expanded = false;
                 self.focus_self(window, cx);
@@ -595,41 +451,6 @@ impl SettingsView {
             (self.on_close)(window, cx);
             cx.stop_propagation();
         }
-    }
-
-    fn open_blacklist_app_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(SharedString::from(
-                t!("settings.vault_privacy.blacklist_browse_prompt").to_string(),
-            )),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            {
-                let name = stem.trim().to_owned();
-                if !name.is_empty() {
-                    let _ = this.update(cx, |view, cx| {
-                        view.runtime.update_config(|cfg| {
-                            if !cfg
-                                .app_blacklist
-                                .iter()
-                                .any(|x| x.eq_ignore_ascii_case(&name))
-                            {
-                                cfg.app_blacklist.push(name.clone());
-                            }
-                        });
-                        view.blacklist_adding = false;
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
     }
 
     fn open_ocr_zip_picker(&mut self, cx: &mut Context<'_, Self>) {
@@ -828,10 +649,6 @@ impl Render for SettingsView {
                 t!("settings.appearance.title").to_string(),
                 self.render_appearance(&cfg, &palette, cx),
             ),
-            SettingsTab::VaultPrivacy => (
-                t!("settings.vault_privacy.title").to_string(),
-                self.render_vault_privacy(&cfg, &palette, cx),
-            ),
             SettingsTab::StorageBackup => (
                 t!("settings.storage.title").to_string(),
                 self.render_storage_backup(&cfg, &palette, cx),
@@ -894,6 +711,18 @@ impl Render for SettingsView {
                     )
                     .children(SettingsTab::ALL.iter().copied().map(|tab| {
                         let active = self.active_tab == tab;
+                        let tab_icon = match tab {
+                            SettingsTab::General => AppIcon::Settings,
+                            SettingsTab::Appearance => AppIcon::Eye,
+                            SettingsTab::StorageBackup => AppIcon::Download,
+                            SettingsTab::OcrPlugins => AppIcon::Search,
+                            SettingsTab::AboutUpdates => AppIcon::CheckUpdate,
+                        };
+                        let icon_color = if active {
+                            palette.accent_blue
+                        } else {
+                            palette.text_muted
+                        };
                         div()
                             .id(SharedString::from(format!(
                                 "settings-nav-{}",
@@ -909,17 +738,16 @@ impl Render for SettingsView {
                                 gpui_kit::transparent_black()
                             })
                             .hover(|s| {
-                                s.bg(if active {
-                                    palette.bg_selected_hover()
+                                if active {
+                                    s.bg(palette.bg_selected_hover())
                                 } else {
-                                    palette.bg_hover
-                                })
+                                    s.bg(palette.bg_hover).text_color(palette.text_primary)
+                                }
                             })
-                            .px(px(10.0))
+                            .px(px(9.5))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .text_size(px(spx(ui_scale, 12.0)))
                             .line_height(px(spx(ui_scale, 16.0)))
                             .font_weight(if active {
@@ -937,19 +765,26 @@ impl Render for SettingsView {
                                     this.select_tab(tab, cx);
                                 }
                             }))
-                            .child(t!(tab.i18n_key()).to_string())
+                            .child(app_icon(tab_icon, spx(ui_scale, 13.5), icon_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(t!(tab.i18n_key()).to_string()),
+                            )
                     }))
                     .child(div().id("settings-nav-drag-spacer").flex_1().w_full())
                     .child(
                         div()
                             .w_full()
                             .h(px(28.0))
-                            .rounded(px(8.0))
-                            .bg(palette.bg_surface)
-                            .p(px(3.0))
+                            .rounded(px(8.5))
+                            .bg(palette.bg_input)
+                            .p(px(2.5))
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
+                            .gap(px(2.5))
                             .child(lang_pill(
                                 "lang-zh",
                                 "中文",
@@ -972,7 +807,7 @@ impl Render for SettingsView {
                             )),
                     ),
             )
-            // Right Clean Content Surface (bg/surface, r=12, pad=[18,22,16,22])
+            // Right Clean Content Surface (bg/surface, r=10, elevated macOS sheet)
             .child(
                 div()
                     .flex_1()
@@ -980,6 +815,7 @@ impl Render for SettingsView {
                     .h_full()
                     .rounded(px(LayoutSpec::RIGHT_SURFACE_RADIUS))
                     .bg(palette.bg_surface)
+                    .shadow(palette.card_shadow())
                     .pt(px(18.0))
                     .px(px(22.0))
                     .pb(px(16.0))
@@ -1012,10 +848,10 @@ impl Render for SettingsView {
                                     .id("settings-back-btn")
                                     .cursor_pointer()
                                     .flex_shrink_0()
-                                    .size(px(26.0))
-                                    .rounded(px(7.0))
+                                    .size(px(27.0))
+                                    .rounded(px(8.0))
                                     .bg(gpui_kit::transparent_black())
-                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .hover(|s| s.bg(palette.accent_red_soft()))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2201,458 +2037,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Renders Account Vault and Privacy Protection settings.
-    fn render_vault_privacy(
-        &self,
-        cfg: &AppConfig,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let rt_pol_1 = Rc::clone(&self.runtime);
-        let rt_pol_2 = Rc::clone(&self.runtime);
-        let rt_pol_3 = Rc::clone(&self.runtime);
-        let rt_timeout = Rc::clone(&self.runtime);
-        let rt_lock = Rc::clone(&self.runtime);
-        let rt_conf = Rc::clone(&self.runtime);
-        let rt_rest = Rc::clone(&self.runtime);
-        let has_envelope = self.runtime.vault.has_passphrase_envelope();
-        let pw_btn_label = if has_envelope {
-            t!("settings.vault_privacy.change_pass").to_string()
-        } else {
-            t!("settings.vault_privacy.set_pass").to_string()
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(11.0))
-            .child(section_header(
-                &t!("settings.vault_privacy.unlock_policy"),
-                Some(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .id("settings-vault-change-pw-toggle")
-                                .cursor_pointer()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_blue)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if !was_blind_drag_consumed() {
-                                        this.vault_pass_changing = !this.vault_pass_changing;
-                                        this.vault_pass_status = None;
-                                        if this.vault_pass_changing {
-                                            let fh = if has_envelope {
-                                                this.vault_old_pass_input.read(cx).focus_handle(cx)
-                                            } else {
-                                                this.vault_new_pass_input.read(cx).focus_handle(cx)
-                                            };
-                                            window.focus(&fh, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(pw_btn_label),
-                        )
-                        .child(
-                            div()
-                                .id("settings-vault-lock-now")
-                                .cursor_pointer()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_secondary)
-                                .hover(|s| s.text_color(palette.text_primary))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    if !was_blind_drag_consumed() {
-                                        rt_lock.vault.lock();
-                                        rt_lock.notify_ui(crate::state::UiEvent::HistoryUpdated);
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(t!("settings.vault_privacy.lock_now").to_string()),
-                        )
-                        .into_any_element(),
-                ),
-                palette,
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(policy_option_card(
-                        "pol-trusted",
-                        "信任本机",
-                        "免密 · 托管密钥环",
-                        cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
-                        palette,
-                        cx.listener(move |_, _, _, cx| {
-                            if rt_pol_1
-                                .vault
-                                .is_unlocked(VaultUnlockPolicy::OncePerSession, 60)
-                            {
-                                let _ = rt_pol_1.vault.enable_trusted_while_unlocked();
-                            }
-                            rt_pol_1.update_config(|c| {
-                                c.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
-                            });
-                            cx.notify();
-                        }),
-                    ))
-                    .child(policy_option_card(
-                        "pol-timeout",
-                        &format!("{} 分钟锁定", cfg.vault_timeout_minutes),
-                        "按需主密码解锁",
-                        cfg.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
-                        palette,
-                        cx.listener(move |_, _, _, cx| {
-                            let _ = rt_pol_2.vault.clear_trusted_cache();
-                            rt_pol_2.update_config(|c| {
-                                c.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout
-                            });
-                            cx.notify();
-                        }),
-                    ))
-                    .child(policy_option_card(
-                        "pol-session",
-                        "单次会话",
-                        "每次开机仅输一次",
-                        cfg.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
-                        palette,
-                        cx.listener(move |_, _, _, cx| {
-                            let _ = rt_pol_3.vault.clear_trusted_cache();
-                            rt_pol_3.update_config(|c| {
-                                c.vault_unlock_policy = VaultUnlockPolicy::OncePerSession
-                            });
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .when(
-                cfg.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
-                |el| {
-                    let items = VAULT_TIMEOUT_OPTIONS
-                        .iter()
-                        .copied()
-                        .map(|mins| {
-                            let rt = Rc::clone(&rt_timeout);
-                            (
-                                format!("{mins} 分钟"),
-                                cfg.vault_timeout_minutes == mins,
-                                Rc::new(cx.listener(move |_, _, _, cx| {
-                                    rt.update_config(|c| c.vault_timeout_minutes = mins);
-                                    cx.notify();
-                                })) as SegmentClickHandler,
-                            )
-                        })
-                        .collect();
-                    el.child(clean_segment_bar(palette.bg_code, items, palette))
-                },
-            )
-            .when(self.vault_pass_changing, |el| {
-                el.child(
-                    soft_group(10.0, 12.0, 7.0, palette)
-                        .when(has_envelope, |g| {
-                            g.child(
-                                div()
-                                    .w_full()
-                                    .h(px(28.0))
-                                    .rounded(px(6.0))
-                                    .bg(palette.bg_surface)
-                                    .px(px(9.0))
-                                    .flex()
-                                    .items_center()
-                                    .child(input_shield(
-                                        "vault-old-pass-shield",
-                                        Input::new(&self.vault_old_pass_input)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .focus_bordered(false)
-                                            .text_size(px(11.0))
-                                            .into_any_element(),
-                                    )),
-                            )
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(28.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.bg_surface)
-                                        .px(px(9.0))
-                                        .flex()
-                                        .items_center()
-                                        .child(input_shield(
-                                            "vault-new-pass-shield",
-                                            Input::new(&self.vault_new_pass_input)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .focus_bordered(false)
-                                                .text_size(px(11.0))
-                                                .into_any_element(),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .id("vault-save-pass-btn")
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .h(px(28.0))
-                                        .px(px(11.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.accent_blue)
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.accent_on_primary)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            if !was_blind_drag_consumed() {
-                                                this.submit_vault_passphrase_change(win, cx);
-                                            }
-                                        }))
-                                        .child(t!("preview.alias_save").to_string()),
-                                ),
-                        ),
-                )
-            })
-            .when_some(self.vault_pass_status.clone(), |el, (msg, ok)| {
-                el.child(
-                    div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .text_color(if ok {
-                            palette.accent_green
-                        } else {
-                            palette.accent_red
-                        })
-                        .child(msg),
-                )
-            })
-            .child(
-                soft_group(10.0, 14.0, 10.0, palette)
-                    .child(clean_toggle_row(
-                        "toggle-ignore-confidential",
-                        &t!("settings.vault_privacy.ignore_confidential"),
-                        &t!("settings.vault_privacy.ignore_confidential_sub"),
-                        cfg.ignore_confidential_clipboard,
-                        palette,
-                        cx.listener(move |_, _, _, cx| {
-                            rt_conf.update_config(|c| {
-                                c.ignore_confidential_clipboard = !c.ignore_confidential_clipboard
-                            });
-                            cx.notify();
-                        }),
-                    ))
-                    .child(clean_toggle_row(
-                        "toggle-restore-after-fill",
-                        &t!("settings.vault_privacy.restore_clipboard"),
-                        &t!("settings.vault_privacy.restore_clipboard_sub"),
-                        cfg.restore_clipboard_after_autofill,
-                        palette,
-                        cx.listener(move |_, _, _, cx| {
-                            rt_rest.update_config(|c| {
-                                c.restore_clipboard_after_autofill =
-                                    !c.restore_clipboard_after_autofill
-                            });
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(section_header(
-                "忽略应用黑名单",
-                Some(
-                    div()
-                        .id("bl-toggle-add-btn")
-                        .cursor_pointer()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_blue)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !was_blind_drag_consumed() {
-                                this.blacklist_adding = !this.blacklist_adding;
-                                if this.blacklist_adding {
-                                    this.running_apps = list_running_desktop_apps();
-                                    let fh = this.blacklist_input.read(cx).focus_handle(cx);
-                                    window.focus(&fh, cx);
-                                }
-                                cx.notify();
-                            }
-                        }))
-                        .child("+ 选择应用")
-                        .into_any_element(),
-                ),
-                palette,
-            ))
-            .child(
-                soft_group(10.0, 12.0, 8.0, palette)
-                    .when(self.blacklist_adding, |el| {
-                        let available_apps: Vec<String> = self
-                            .running_apps
-                            .iter()
-                            .filter(|app| {
-                                !cfg.app_blacklist
-                                    .iter()
-                                    .any(|b| b.eq_ignore_ascii_case(app))
-                            })
-                            .cloned()
-                            .collect();
-                        el.child(
-                            div()
-                                .w_full()
-                                .rounded(px(8.0))
-                                .bg(palette.bg_surface)
-                                .p(px(8.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h(px(24.0))
-                                                .rounded(px(6.0))
-                                                .bg(palette.bg_window)
-                                                .px(px(8.0))
-                                                .flex()
-                                                .items_center()
-                                                .child(input_shield(
-                                                    "bl-input-shield",
-                                                    Input::new(&self.blacklist_input)
-                                                        .appearance(false)
-                                                        .bordered(false)
-                                                        .focus_bordered(false)
-                                                        .text_size(px(10.0))
-                                                        .into_any_element(),
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("bl-browse-app-btn")
-                                                .cursor_pointer()
-                                                .flex_shrink_0()
-                                                .h(px(24.0))
-                                                .px(px(8.0))
-                                                .rounded(px(6.0))
-                                                .bg(palette.bg_window)
-                                                .hover(|s| s.bg(palette.bg_hover))
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette.accent_blue)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if !was_blind_drag_consumed() {
-                                                        this.open_blacklist_app_picker(cx);
-                                                    }
-                                                }))
-                                                .child(
-                                                    t!("settings.vault_privacy.blacklist_browse_app")
-                                                        .to_string(),
-                                                ),
-                                        ),
-                                )
-                                .when(!available_apps.is_empty(), |el| {
-                                    el.child(
-                                        div().w_full().flex().flex_wrap().gap(px(5.0)).children(
-                                            available_apps.into_iter().take(12).enumerate().map(
-                                                |(idx, app)| {
-                                                    let rt_add = Rc::clone(&self.runtime);
-                                                    let app_add = app.clone();
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "bl-pick-{idx}"
-                                                        )))
-                                                        .cursor_pointer()
-                                                        .px(px(7.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(palette.bg_window)
-                                                        .hover(|s| s.bg(palette.bg_selected))
-                                                        .text_size(px(10.0))
-                                                        .text_color(palette.text_primary)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if was_blind_drag_consumed() {
-                                                                    return;
-                                                                }
-                                                                let name = app_add.clone();
-                                                                rt_add.update_config(|c| {
-                                                                    if !c
-                                                                        .app_blacklist
-                                                                        .iter()
-                                                                        .any(|x| {
-                                                                            x.eq_ignore_ascii_case(
-                                                                                &name,
-                                                                            )
-                                                                        })
-                                                                    {
-                                                                        c.app_blacklist.push(name);
-                                                                    }
-                                                                });
-                                                                this.blacklist_adding = false;
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(format!("+ {app}"))
-                                                },
-                                            ),
-                                        ),
-                                    )
-                                }),
-                        )
-                    })
-                    .child(
-                        div().w_full().flex().flex_wrap().gap(px(6.0)).children(
-                            cfg.app_blacklist.iter().enumerate().map(|(idx, app)| {
-                                let app_cmp = app.clone();
-                                let rt_rm = Rc::clone(&self.runtime);
-                                div()
-                                    .id(SharedString::from(format!("bl-chip-{idx}")))
-                                    .cursor_pointer()
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(palette.bg_surface)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(10.5))
-                                    .line_height(px(13.0))
-                                    .text_color(palette.text_primary)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            rt_rm.update_config(|c| {
-                                                c.app_blacklist.retain(|item| item != &app_cmp);
-                                            });
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(format!("{app} ×"))
-                            }),
-                        ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     /// Renders Storage Breakdown and encrypted `.cbx` archive backup settings.
     fn render_storage_backup(
         &self,
@@ -3033,6 +2417,8 @@ impl SettingsView {
                             .h(px(32.0))
                             .rounded(px(8.0))
                             .bg(palette.accent_blue)
+                            .hover(|s| s.bg(palette.accent_blue_hover()))
+                            .shadow(palette.primary_cta_shadow())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -3824,16 +3210,23 @@ fn lang_pill(
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    div()
+    let mut el = div()
         .id(id)
         .cursor_pointer()
         .flex_1()
-        .h(px(22.0))
-        .rounded(px(6.0))
+        .h(px(23.0))
+        .rounded(px(6.5))
         .bg(if active {
-            palette.bg_selected
+            palette.segmented_thumb_bg()
         } else {
             gpui_kit::transparent_black()
+        })
+        .hover(|s| {
+            if active {
+                s
+            } else {
+                s.text_color(palette.text_primary)
+            }
         })
         .flex()
         .items_center()
@@ -3846,7 +3239,7 @@ fn lang_pill(
             FontWeight::NORMAL
         })
         .text_color(if active {
-            palette.accent_blue
+            palette.text_primary
         } else {
             palette.text_muted
         })
@@ -3855,8 +3248,11 @@ fn lang_pill(
                 on_click(ev, win, cx);
             }
         })
-        .child(label)
-        .into_any_element()
+        .child(label);
+    if active {
+        el = el.shadow(palette.segmented_thumb_shadow());
+    }
+    el.into_any_element()
 }
 
 fn interactive_hotkey_row(
@@ -3894,14 +3290,15 @@ fn interactive_hotkey_row(
         )
         .child(
             div()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(6.0))
+                .px(px(8.5))
+                .py(px(3.5))
+                .rounded(px(6.5))
                 .bg(if recording {
                     palette.accent_blue_soft
                 } else {
-                    palette.bg_elevated
+                    palette.bg_surface
                 })
+                .shadow(palette.keycap_shadow())
                 .hover(|s| if recording { s } else { s.bg(palette.bg_hover) })
                 .font_family(mono_font_family())
                 .text_size(px(10.0))
@@ -3924,35 +3321,35 @@ fn clean_segment_bar(
 ) -> AnyElement {
     div()
         .w_full()
-        .rounded(px(8.0))
+        .rounded(px(9.0))
         .bg(track_bg)
         .p(px(3.0))
         .flex()
         .items_center()
-        .gap(px(3.0))
+        .gap(px(2.5))
         .children(
             items
                 .into_iter()
                 .enumerate()
                 .map(|(idx, (label, active, cb))| {
-                    div()
+                    let mut seg = div()
                         .id(SharedString::from(format!("clean-seg-{idx}-{label}")))
                         .cursor_pointer()
                         .flex_1()
-                        .py(px(5.0))
+                        .py(px(5.5))
                         .px(px(8.0))
-                        .rounded(px(6.0))
+                        .rounded(px(6.5))
                         .bg(if active {
-                            palette.bg_selected
+                            palette.segmented_thumb_bg()
                         } else {
                             gpui_kit::transparent_black()
                         })
                         .hover(|s| {
-                            s.bg(if active {
-                                palette.bg_selected_hover()
+                            if active {
+                                s
                             } else {
-                                palette.bg_hover
-                            })
+                                s.bg(palette.bg_hover).text_color(palette.text_primary)
+                            }
                         })
                         .flex()
                         .items_center()
@@ -3965,7 +3362,7 @@ fn clean_segment_bar(
                             FontWeight::NORMAL
                         })
                         .text_color(if active {
-                            palette.accent_blue
+                            palette.text_primary
                         } else {
                             palette.text_secondary
                         })
@@ -3974,7 +3371,11 @@ fn clean_segment_bar(
                                 cb(ev, win, cx);
                             }
                         })
-                        .child(label)
+                        .child(label);
+                    if active {
+                        seg = seg.shadow(palette.segmented_thumb_shadow());
+                    }
+                    seg
                 }),
         )
         .into_any_element()
@@ -3989,14 +3390,14 @@ fn toggle_switch(
     div()
         .id(id)
         .cursor_pointer()
-        .w(px(32.0))
-        .h(px(18.0))
+        .w(px(34.0))
+        .h(px(19.0))
         .flex_shrink_0()
         .rounded(px(999.0))
         .bg(if enabled {
             palette.accent_blue
         } else {
-            palette.bg_elevated
+            palette.toggle_track_off()
         })
         .p(px(2.0))
         .flex()
@@ -4010,9 +3411,10 @@ fn toggle_switch(
         })
         .child(
             div()
-                .size(px(14.0))
+                .size(px(15.0))
                 .rounded(px(999.0))
-                .bg(gpui_kit::rgb(0xFFFFFF)),
+                .bg(gpui_kit::rgb(0xFFFFFF))
+                .shadow(palette.toggle_knob_shadow()),
         )
         .into_any_element()
 }
@@ -4065,14 +3467,14 @@ fn clean_toggle_row(
         )
         .child(
             div()
-                .w(px(32.0))
-                .h(px(18.0))
+                .w(px(34.0))
+                .h(px(19.0))
                 .flex_shrink_0()
                 .rounded(px(999.0))
                 .bg(if enabled {
                     palette.accent_blue
                 } else {
-                    palette.bg_elevated
+                    palette.toggle_track_off()
                 })
                 .p(px(2.0))
                 .flex()
@@ -4081,9 +3483,10 @@ fn clean_toggle_row(
                 .when(!enabled, |el| el.justify_start())
                 .child(
                     div()
-                        .size(px(14.0))
+                        .size(px(15.0))
                         .rounded(px(999.0))
-                        .bg(gpui_kit::rgb(0xFFFFFF)),
+                        .bg(gpui_kit::rgb(0xFFFFFF))
+                        .shadow(palette.toggle_knob_shadow()),
                 ),
         )
         .into_any_element()
@@ -4148,27 +3551,59 @@ fn theme_preview_card(
         .child(
             div()
                 .w_full()
-                .h(px(24.0))
-                .rounded(px(6.0))
+                .h(px(28.0))
+                .rounded(px(7.0))
                 .bg(hex_to_hsla(swatch.bg, 1.0))
-                .px(px(6.0))
+                .shadow(palette.keycap_shadow())
+                .px(px(6.5))
                 .py(px(5.0))
                 .flex()
-                .items_center()
-                .gap(px(4.0))
+                .flex_col()
+                .justify_between()
                 .child(
                     div()
-                        .flex_1()
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(hex_to_hsla(swatch.pane, 1.0)),
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .size(px(3.5))
+                                .rounded(px(999.0))
+                                .bg(palette.accent_red.opacity(0.75)),
+                        )
+                        .child(
+                            div()
+                                .size(px(3.5))
+                                .rounded(px(999.0))
+                                .bg(palette.accent_amber.opacity(0.75)),
+                        )
+                        .child(
+                            div()
+                                .size(px(3.5))
+                                .rounded(px(999.0))
+                                .bg(palette.accent_green.opacity(0.75)),
+                        ),
                 )
                 .child(
                     div()
-                        .w(px(16.0))
-                        .h(px(12.0))
-                        .rounded(px(4.0))
-                        .bg(hex_to_hsla(swatch.accent, 1.0)),
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(10.0))
+                                .rounded(px(3.5))
+                                .bg(hex_to_hsla(swatch.pane, 1.0)),
+                        )
+                        .child(
+                            div()
+                                .w(px(18.0))
+                                .h(px(10.0))
+                                .rounded(px(3.5))
+                                .bg(hex_to_hsla(swatch.accent, 1.0)),
+                        ),
                 ),
         )
         .child(
@@ -4198,76 +3633,22 @@ fn theme_preview_card(
                     div()
                         .text_size(px(10.0))
                         .line_height(px(13.0))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(if active {
                             palette.accent_blue
                         } else {
                             palette.text_muted
                         })
-                        .child(tag),
+                        .child(if active {
+                            format!("{tag} ✓")
+                        } else {
+                            tag.to_owned()
+                        }),
                 ),
-        )
-        .into_any_element()
-}
-
-fn policy_option_card(
-    id: &'static str,
-    title: &str,
-    subtitle: &str,
-    active: bool,
-    palette: &ThemePalette,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .flex_1()
-        .rounded(px(9.0))
-        .bg(if active {
-            palette.bg_selected
-        } else {
-            palette.bg_window
-        })
-        .hover(|s| {
-            s.bg(if active {
-                palette.bg_selected_hover()
-            } else {
-                palette.bg_hover
-            })
-        })
-        .px(px(10.0))
-        .py(px(9.0))
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            div()
-                .text_size(px(11.0))
-                .line_height(px(14.0))
-                .font_weight(if active {
-                    ui_weight_bold()
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if active {
-                    palette.accent_blue
-                } else {
-                    palette.text_primary
-                })
-                .truncate()
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(9.5))
-                .line_height(px(13.0))
-                .text_color(palette.text_muted)
-                .truncate()
-                .child(subtitle.to_owned()),
         )
         .into_any_element()
 }

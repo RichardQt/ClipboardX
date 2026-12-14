@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use clipboardx_core::inspector::parse_data_image_uri;
 use clipboardx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, FilterTab, Group, GroupId,
-    LayoutSpec, PlatformBridge, SmartSubtype, VaultEntry, VaultEntryId, VaultUnlockPolicy,
+    LayoutSpec, PlatformBridge, SmartSubtype,
 };
-use clipboardx_platform::{AutofillAction, open_external_url, reveal_file_in_os};
+use clipboardx_platform::{open_external_url, reveal_file_in_os};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
@@ -28,8 +28,8 @@ use crate::history::preview::{
     decode_base64_bytes, format_relative_time, render_preview_card,
 };
 use crate::icons::{
-    AppIcon, app_icon, input_shield, is_blind_dragging, kit_icon, reset_blind_drag_click_guard,
-    was_blind_drag_consumed,
+    AppIcon, app_icon, brand_app_icon, input_shield, is_blind_dragging, kit_icon,
+    reset_blind_drag_click_guard, was_blind_drag_consumed,
 };
 use crate::selectable_text::TextSelectionState;
 use crate::shell::hover_preview_popup::HoverPreviewContent;
@@ -38,10 +38,10 @@ use crate::theme::{
     ThemePalette, extract_color_swatch_hsla, lerp_f32, mono_font_family, sync_component_theme,
     ui_font_family, ui_weight_bold,
 };
-use crate::vault::{
-    RowContextMenuCb, RowHoverCb, RowIndexCb, VaultCallbacks, VaultPaneProps, VaultRowActions,
-    VaultUiState, render_vault_list_row, render_vault_right_pane,
-};
+
+type RowIndexCb = Rc<dyn Fn(usize, &mut App)>;
+type RowHoverCb = Rc<dyn Fn(usize, bool, &mut App)>;
+type RowContextMenuCb = Rc<dyn Fn(usize, Point<Pixels>, &mut App)>;
 
 const WARM_THUMB_BATCH: usize = 2;
 const TAB_HOVER_DWELL_MS: u64 = 55;
@@ -75,7 +75,6 @@ pub(crate) fn extract_hotkey_main_key_lower(spec: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoverPreviewTarget {
     Clip(ClipItemId),
-    Vault(VaultEntryId),
 }
 
 /// Request payload emitted when hovering or keyboard-navigating rows in slim mode.
@@ -110,26 +109,8 @@ pub enum PanelRequest {
     CopyHoverPreviewSelection,
 }
 
-#[derive(Debug, Clone)]
-enum RowEntry {
-    Clip(ClipSummary),
-    Vault(VaultEntry),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RowKey {
-    Clip(ClipItemId),
-    Vault(VaultEntryId),
-}
-
-impl RowEntry {
-    fn key(&self) -> RowKey {
-        match self {
-            Self::Clip(summary) => RowKey::Clip(summary.id),
-            Self::Vault(entry) => RowKey::Vault(entry.id),
-        }
-    }
-}
+pub(crate) struct RowKey(pub(crate) ClipItemId);
 
 /// Resolves the next `active_index` after reloading rows:
 /// - Empty list -> `None`.
@@ -263,7 +244,7 @@ pub(crate) fn next_hover_state(
     }
 }
 
-/// Primary clipboard & account-vault panel rendering both the 680x420 dual-pane layout
+/// Primary clipboard panel rendering both the 680x420 dual-pane layout
 /// and the 328x420 slim single-column mode with 180ms VSync-driven smooth collapse animation,
 /// unified single hover-sticky highlight, hover-to-switch tabs, instant image preview, and context menus.
 pub struct HistoryPanel {
@@ -279,7 +260,6 @@ pub struct HistoryPanel {
     content_editing_id: Option<ClipItemId>,
     group_popover_open: bool,
     image_actual_size: bool,
-    vault_ui: VaultUiState,
     _subscriptions: Vec<Subscription>,
     list_state: ListState,
 
@@ -294,7 +274,7 @@ pub struct HistoryPanel {
     groups: Vec<Group>,
     search_query: String,
     fetch_limit: usize,
-    rows: Rc<[RowEntry]>,
+    rows: Rc<[ClipSummary]>,
     total_count: u64,
     active_index: Option<usize>,
     pointer_hovered_index: Option<usize>,
@@ -303,14 +283,10 @@ pub struct HistoryPanel {
     selected_item: Option<ClipItem>,
     prepared_preview: Option<PreparedPreview>,
     item_cache: HashMap<ClipItemId, (ClipItem, PreparedPreview)>,
-    selected_vault: Option<VaultEntry>,
-    vault_initialized: bool,
-    vault_has_passphrase: bool,
     cached_image: Option<(ClipItemId, Arc<Image>)>,
     copied_feedback: Option<(String, Instant)>,
     copied_clear_task: Option<Task<()>>,
     preview_selection: Rc<RefCell<TextSelectionState>>,
-    vault_delete_confirm_task: Option<Task<()>>,
     /// Main key of the global hotkey currently held down during launch (e.g. `"v"` for `Alt+V`).
     /// While armed, search focus is deferred and repeat keystrokes for this key are swallowed so
     /// releasing `Alt` slightly before `V` never floods `vvvvvv` into the search box.
@@ -352,17 +328,6 @@ impl HistoryPanel {
             .new(|cx| InputState::new(window, cx).placeholder("输入新分组名称，回车新建并归类..."));
         let content_input =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("编辑剪贴板文本内容..."));
-
-        let vault_ui = VaultUiState::new(
-            window,
-            cx,
-            |panel, window, cx| {
-                panel.submit_vault_unlock_passphrase(window, cx);
-            },
-            |panel, window, cx| {
-                panel.save_vault_editor(window, cx);
-            },
-        );
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, _window, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -406,7 +371,6 @@ impl HistoryPanel {
             content_editing_id: None,
             group_popover_open: false,
             image_actual_size: false,
-            vault_ui,
             _subscriptions: vec![search_sub, alias_sub, group_sub],
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
                 .with_uniform_item_height(px(cfg.scaled_list_row_stride())),
@@ -429,14 +393,10 @@ impl HistoryPanel {
             selected_item: None,
             prepared_preview: None,
             item_cache: HashMap::new(),
-            selected_vault: None,
-            vault_initialized: false,
-            vault_has_passphrase: false,
             cached_image: None,
             copied_feedback: None,
             copied_clear_task: None,
             preview_selection: Rc::new(RefCell::new(TextSelectionState::default())),
-            vault_delete_confirm_task: None,
             hotkey_release_guard: None,
         };
         panel.refresh_items(cx);
@@ -459,8 +419,7 @@ impl HistoryPanel {
     }
 
     pub fn is_editing_inline_form(&self) -> bool {
-        self.vault_ui.editor_open
-            || self.alias_editing_id.is_some()
+        self.alias_editing_id.is_some()
             || self.group_editing_id.is_some()
             || self.content_editing_id.is_some()
     }
@@ -552,7 +511,7 @@ impl HistoryPanel {
         }
     }
 
-    /// Reloads history items, groups, unlocked vault entries, and image thumbnails,
+    /// Reloads history items, groups, and image thumbnails,
     /// preserving the current virtualized scroll offset unless a filter/query reset occurred.
     pub fn refresh_items(&mut self, cx: &mut Context<'_, Self>) {
         self.refresh_items_with_scroll(cx, false);
@@ -563,7 +522,7 @@ impl HistoryPanel {
         let prev_active_index = self.active_index;
         let prev_active_key = prev_active_index
             .and_then(|idx| self.rows.get(idx))
-            .map(RowEntry::key);
+            .map(|s| RowKey(s.id));
         let cfg = self.runtime.snapshot_config();
         let tab = self.active_tab;
         let query = self.search_query.clone();
@@ -572,73 +531,24 @@ impl HistoryPanel {
         self.groups = self.runtime.service.list_groups().unwrap_or_default();
         self.pointer_hovered_index = None;
 
-        if tab == FilterTab::Accounts
-            && !self
-                .runtime
-                .vault
-                .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
-        {
-            let _ = self
-                .runtime
-                .vault
-                .try_unlock_trusted(cfg.vault_unlock_policy);
-        }
-
-        let vault_unlocked = self
+        let clip_hits = self
             .runtime
-            .vault
-            .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes);
-        self.vault_initialized = self.runtime.vault.exists();
-        self.vault_has_passphrase = self.runtime.vault.has_passphrase_envelope();
+            .service
+            .query_summaries(
+                tab,
+                group,
+                &query,
+                cfg.hide_favorites_in_all,
+                self.fetch_limit,
+            )
+            .unwrap_or_default();
+        self.total_count = self
+            .runtime
+            .service
+            .total_count()
+            .unwrap_or(clip_hits.len() as u64);
 
-        let mut combined = Vec::new();
-
-        if tab == FilterTab::Accounts {
-            if vault_unlocked {
-                let entries = self
-                    .runtime
-                    .vault
-                    .list_entries(&query, 200)
-                    .unwrap_or_default();
-                self.total_count = entries.len() as u64;
-                for entry in entries {
-                    combined.push(RowEntry::Vault(entry));
-                }
-            } else {
-                self.total_count = 0;
-            }
-        } else {
-            if tab == FilterTab::All
-                && vault_unlocked
-                && !query.trim().is_empty()
-                && let Ok(vault_hits) = self.runtime.vault.list_entries(query.trim(), 5)
-            {
-                for entry in vault_hits {
-                    combined.push(RowEntry::Vault(entry));
-                }
-            }
-            let clip_hits = self
-                .runtime
-                .service
-                .query_summaries(
-                    tab,
-                    group,
-                    &query,
-                    cfg.hide_favorites_in_all,
-                    self.fetch_limit,
-                )
-                .unwrap_or_default();
-            for clip in clip_hits {
-                combined.push(RowEntry::Clip(clip));
-            }
-            self.total_count = self
-                .runtime
-                .service
-                .total_count()
-                .unwrap_or(combined.len() as u64);
-        }
-
-        self.rows = Rc::from(combined);
+        self.rows = Rc::from(clip_hits);
         self.selected_item = None;
         self.prepared_preview = None;
         self.list_state
@@ -660,7 +570,6 @@ impl HistoryPanel {
             self.context_menu = None;
             self.selected_item = None;
             self.prepared_preview = None;
-            self.selected_vault = None;
             self.cached_image = None;
             if self.is_slim {
                 (self.on_request)(PanelRequest::HoverPreview(None));
@@ -678,7 +587,7 @@ impl HistoryPanel {
             {
                 self.hover_guard.clear_pointer_row();
             }
-            let new_keys: Vec<RowKey> = self.rows.iter().map(RowEntry::key).collect();
+            let new_keys: Vec<RowKey> = self.rows.iter().map(|s| RowKey(s.id)).collect();
             self.active_index = resolve_refreshed_active_index(
                 &new_keys,
                 prev_active_index,
@@ -691,8 +600,7 @@ impl HistoryPanel {
     }
 
     fn maybe_load_more(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        if self.active_tab != FilterTab::Accounts
-            && self.rows.len() >= self.fetch_limit
+        if self.rows.len() >= self.fetch_limit
             && (self.rows.len() as u64) < self.total_count
             && self.fetch_limit < MAX_FETCH_LIMIT
         {
@@ -709,13 +617,10 @@ impl HistoryPanel {
     fn warm_visible_thumbnails(&mut self) {
         let mut loaded_thumbs = 0usize;
         let mut loaded_previews = 0usize;
-        for row in self.rows.iter() {
+        for summary in self.rows.iter() {
             if loaded_thumbs >= WARM_THUMB_BATCH && loaded_previews >= 2 {
                 break;
             }
-            let RowEntry::Clip(summary) = row else {
-                continue;
-            };
             if summary.kind == ClipKind::Image && loaded_thumbs < WARM_THUMB_BATCH {
                 loaded_thumbs += 1;
                 let _ = self.runtime.warm_image_thumb_from_summary(summary);
@@ -752,7 +657,6 @@ impl HistoryPanel {
         self.item_cache.shrink_to_fit();
         self.prepared_preview = None;
         self.selected_item = None;
-        self.selected_vault = None;
         self.cached_image.take().map(|(_, img)| img)
     }
 
@@ -875,9 +779,6 @@ impl HistoryPanel {
         }
         self.active_tab = tab;
         self.fetch_limit = INITIAL_FETCH_LIMIT;
-        self.vault_ui.editor_open = false;
-        self.vault_ui.reveal_password = false;
-        self.vault_ui.confirm_delete_id = None;
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.context_menu = None;
@@ -905,12 +806,9 @@ impl HistoryPanel {
         ix: usize,
         immediate: bool,
     ) -> Option<HoverPreviewRequest> {
-        let target = match self.rows.get(ix)? {
-            RowEntry::Clip(summary) => HoverPreviewTarget::Clip(summary.id),
-            RowEntry::Vault(entry) => HoverPreviewTarget::Vault(entry.id),
-        };
+        let summary = self.rows.get(ix)?;
         Some(HoverPreviewRequest {
-            target,
+            target: HoverPreviewTarget::Clip(summary.id),
             row_visual_center_y: self.row_visual_center_y(ix),
             immediate,
         })
@@ -922,62 +820,50 @@ impl HistoryPanel {
         &mut self,
         target: HoverPreviewTarget,
     ) -> Option<HoverPreviewContent> {
-        match target {
-            HoverPreviewTarget::Clip(id) => {
-                let summary_hint = self.rows.iter().find_map(|r| match r {
-                    RowEntry::Clip(s) if s.id == id => Some(s),
-                    _ => None,
-                });
-                let (item, prepared) = if let Some(cached) =
-                    self.item_cache.get(&id).filter(|(it, _)| {
-                        summary_hint.is_none_or(|s| {
-                            it.summary.updated_at_ms == s.updated_at_ms
-                                && it.summary.is_pinned == s.is_pinned
-                                && it.summary.group_id == s.group_id
-                                && it.summary.alias == s.alias
-                                && it.summary.ocr_text == s.ocr_text
-                        })
-                    }) {
-                    cached.clone()
-                } else {
-                    let fetched = self.runtime.service.get_item(id).ok()?;
-                    let prep = PreparedPreview::from_item(&fetched);
-                    if self.item_cache.len() >= 16 {
-                        self.item_cache.clear();
-                    }
-                    self.item_cache.insert(id, (fetched.clone(), prep.clone()));
-                    (fetched, prep)
-                };
-
-                let (image, image_orig_dims) = if item.summary.kind == ClipKind::Image {
-                    if let Some(cached) = self.runtime.get_or_load_image_thumb(id) {
-                        (Some(cached.image), (cached.orig_w, cached.orig_h))
-                    } else {
-                        (
-                            None,
-                            (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32),
-                        )
-                    }
-                } else if item.summary.subtype == SmartSubtype::Base64 {
-                    (load_data_uri_image(item.full_text.trim()), (0, 0))
-                } else {
-                    (None, (0, 0))
-                };
-
-                Some(HoverPreviewContent::Clip {
-                    item: Rc::new(item),
-                    prepared: Rc::new(prepared),
-                    image,
-                    image_orig_dims,
+        let HoverPreviewTarget::Clip(id) = target;
+        let summary_hint = self.rows.iter().find(|s| s.id == id);
+        let (item, prepared) = if let Some(cached) =
+            self.item_cache.get(&id).filter(|(it, _)| {
+                summary_hint.is_none_or(|s| {
+                    it.summary.updated_at_ms == s.updated_at_ms
+                        && it.summary.is_pinned == s.is_pinned
+                        && it.summary.group_id == s.group_id
+                        && it.summary.alias == s.alias
+                        && it.summary.ocr_text == s.ocr_text
                 })
+            }) {
+            cached.clone()
+        } else {
+            let fetched = self.runtime.service.get_item(id).ok()?;
+            let prep = PreparedPreview::from_item(&fetched);
+            if self.item_cache.len() >= 16 {
+                self.item_cache.clear();
             }
-            HoverPreviewTarget::Vault(vid) => self.rows.iter().find_map(|r| match r {
-                RowEntry::Vault(entry) if entry.id == vid => {
-                    Some(HoverPreviewContent::Vault(Rc::new(entry.clone())))
-                }
-                _ => None,
-            }),
-        }
+            self.item_cache.insert(id, (fetched.clone(), prep.clone()));
+            (fetched, prep)
+        };
+
+        let (image, image_orig_dims) = if item.summary.kind == ClipKind::Image {
+            if let Some(cached) = self.runtime.get_or_load_image_thumb(id) {
+                (Some(cached.image), (cached.orig_w, cached.orig_h))
+            } else {
+                (
+                    None,
+                    (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32),
+                )
+            }
+        } else if item.summary.subtype == SmartSubtype::Base64 {
+            (load_data_uri_image(item.full_text.trim()), (0, 0))
+        } else {
+            (None, (0, 0))
+        };
+
+        Some(HoverPreviewContent::Clip {
+            item: Rc::new(item),
+            prepared: Rc::new(prepared),
+            image,
+            image_orig_dims,
+        })
     }
 
     fn load_preview_entry(&mut self) {
@@ -985,10 +871,7 @@ impl HistoryPanel {
             .active_preview_index()
             .and_then(|idx| self.rows.get(idx));
         match target {
-            Some(RowEntry::Clip(summary)) => {
-                self.selected_vault = None;
-                self.vault_ui.reveal_password = false;
-                self.vault_ui.confirm_delete_id = None;
+            Some(summary) => {
                 let id = summary.id;
                 if self
                     .selected_item
@@ -1047,22 +930,9 @@ impl HistoryPanel {
                     }
                 }
             }
-            Some(RowEntry::Vault(entry)) => {
-                self.selected_item = None;
-                self.prepared_preview = None;
-                self.cached_image = None;
-                if self.selected_vault.as_ref().map(|e| e.id) != Some(entry.id) {
-                    self.vault_ui.reveal_password = false;
-                    self.vault_ui.confirm_delete_id = None;
-                }
-                self.selected_vault = Some(entry.clone());
-            }
             None => {
                 self.selected_item = None;
                 self.prepared_preview = None;
-                self.selected_vault = None;
-                self.vault_ui.reveal_password = false;
-                self.vault_ui.confirm_delete_id = None;
                 self.cached_image = None;
             }
         }
@@ -1119,9 +989,7 @@ impl HistoryPanel {
             return;
         }
         let clamped = index.min(self.rows.len() - 1);
-        if self.active_index != Some(clamped)
-            || (self.selected_item.is_none() && self.selected_vault.is_none())
-        {
+        if self.active_index != Some(clamped) || self.selected_item.is_none() {
             self.active_index = Some(clamped);
             self.alias_editing_id = None;
             self.context_menu = None;
@@ -1141,136 +1009,33 @@ impl HistoryPanel {
         let Some(idx) = self.active_index else {
             return;
         };
-        let Some(row) = self.rows.get(idx).cloned() else {
+        let Some(summary) = self.rows.get(idx).cloned() else {
             return;
         };
-        self.activate_row_entry(row, shift);
+        self.activate_clip_entry(summary, shift);
     }
 
-    fn activate_row_entry(&self, row: RowEntry, shift: bool) {
-        match row {
-            RowEntry::Clip(summary) => {
-                if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
-                    self.runtime
-                        .execute_raw_text_paste(summary.ocr_text.trim().to_owned());
-                    (self.on_request)(PanelRequest::AfterPaste);
-                    return;
-                }
-                if let Err(err) = self.runtime.execute_paste(summary.id, shift, false) {
-                    tracing::warn!(error = %err, "paste execution failed");
-                }
-                (self.on_request)(PanelRequest::AfterPaste);
-            }
-            RowEntry::Vault(entry) => {
-                let action = if shift {
-                    AutofillAction::PasswordOnly
-                } else {
-                    AutofillAction::FullSequence
-                };
-                self.runtime.execute_vault_autofill(entry, action);
-                (self.on_request)(PanelRequest::AfterPaste);
-            }
+    fn activate_clip_entry(&self, summary: ClipSummary, shift: bool) {
+        if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
+            self.runtime
+                .execute_raw_text_paste(summary.ocr_text.trim().to_owned());
+            (self.on_request)(PanelRequest::AfterPaste);
+            return;
         }
+        if let Err(err) = self.runtime.execute_paste(summary.id, shift, false) {
+            tracing::warn!(error = %err, "paste execution failed");
+        }
+        (self.on_request)(PanelRequest::AfterPaste);
     }
 
     fn activate_slot(&mut self, one_based_slot: usize) {
         let Some(idx) = one_based_slot.checked_sub(1) else {
             return;
         };
-        let Some(row) = self.rows.get(idx).cloned() else {
+        let Some(summary) = self.rows.get(idx).cloned() else {
             return;
         };
-        self.activate_row_entry(row, false);
-    }
-
-    fn submit_vault_unlock_passphrase(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let pass =
-            zeroize::Zeroizing::new(self.vault_ui.passphrase_input.read(cx).value().to_string());
-        if pass.len() < 4 {
-            self.vault_ui.unlock_key_mismatch = false;
-            self.vault_ui.unlock_error = Some(t!("vault.passphrase_too_short").to_string());
-            cx.notify();
-            return;
-        }
-
-        let cfg = self.runtime.snapshot_config();
-        let cache_trusted = cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
-
-        let res = if !self.runtime.vault.exists() || !self.runtime.vault.has_passphrase_envelope() {
-            if self
-                .runtime
-                .vault
-                .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
-            {
-                self.runtime
-                    .vault
-                    .attach_passphrase_while_unlocked(pass.as_bytes())
-            } else {
-                self.runtime
-                    .vault
-                    .init_with_passphrase(pass.as_bytes(), cache_trusted)
-            }
-        } else {
-            self.runtime
-                .vault
-                .unlock_with_passphrase(pass.as_bytes(), cache_trusted)
-        };
-
-        match res {
-            Ok(()) => {
-                self.vault_ui.unlock_error = None;
-                self.vault_ui.unlock_key_mismatch = false;
-                self.vault_ui
-                    .passphrase_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                let search_focus = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&search_focus, cx);
-                self.refresh_items(cx);
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                tracing::warn!(error = %msg, "vault passphrase unlock failed");
-                let is_mismatch = msg.contains("verify vault.db key failed")
-                    || msg.contains("unlock encrypted vault.db failed");
-                self.vault_ui.unlock_key_mismatch = is_mismatch;
-                self.vault_ui.unlock_error = Some(if is_mismatch {
-                    t!("vault.key_mismatch").to_string()
-                } else {
-                    t!("vault.wrong_passphrase").to_string()
-                });
-                cx.notify();
-            }
-        }
-    }
-
-    fn save_vault_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let draft = self.vault_ui.read_draft(cx);
-        if draft.title.trim().is_empty() || draft.username.trim().is_empty() {
-            self.vault_ui.editor_error = Some("请输入名称与账号".to_owned());
-            cx.notify();
-            return;
-        }
-
-        let res = if let Some(id) = self.vault_ui.editing_id {
-            self.runtime.vault.update_entry(id, &draft)
-        } else {
-            self.runtime.vault.create_entry(&draft).map(|_| ())
-        };
-
-        match res {
-            Ok(()) => {
-                self.vault_ui.editor_open = false;
-                self.vault_ui.editing_id = None;
-                self.vault_ui.editor_error = None;
-                let search_focus = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&search_focus, cx);
-                self.refresh_items(cx);
-            }
-            Err(err) => {
-                self.vault_ui.editor_error = Some(err.to_string());
-                cx.notify();
-            }
-        }
+        self.activate_clip_entry(summary, false);
     }
 
     fn begin_alias_edit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -1434,7 +1199,7 @@ impl HistoryPanel {
 
     fn toggle_pin_selected(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(idx) = self.active_index
-            && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+            && let Some(summary) = self.rows.get(idx)
         {
             if let Err(err) = self.runtime.service.toggle_pin(summary.id) {
                 tracing::warn!(error = %err, "toggle pin failed");
@@ -1448,16 +1213,10 @@ impl HistoryPanel {
         let Some(idx) = self.active_index else {
             return;
         };
-        match self.rows.get(idx) {
-            Some(RowEntry::Clip(summary))
-                if self.runtime.service.delete_item(summary.id).is_ok() =>
-            {
-                self.refresh_items(cx);
-            }
-            Some(RowEntry::Vault(entry)) if self.runtime.vault.delete_entry(entry.id).is_ok() => {
-                self.refresh_items(cx);
-            }
-            _ => {}
+        if let Some(summary) = self.rows.get(idx)
+            && self.runtime.service.delete_item(summary.id).is_ok()
+        {
+            self.refresh_items(cx);
         }
     }
 
@@ -1498,16 +1257,10 @@ impl HistoryPanel {
         }
     }
 
-    fn is_subform_focused(&self, window: &Window, cx: &App) -> bool {
-        if self.vault_ui.editor_open
-            || self.alias_editing_id.is_some()
+    fn is_subform_focused(&self, _window: &Window, _cx: &App) -> bool {
+        self.alias_editing_id.is_some()
             || self.group_editing_id.is_some()
             || self.content_editing_id.is_some()
-        {
-            return true;
-        }
-        let pass_focus = self.vault_ui.passphrase_input.read(cx).focus_handle(cx);
-        pass_focus.is_focused(window)
     }
 
     fn has_active_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -1518,14 +1271,10 @@ impl HistoryPanel {
                 return true;
             }
         }
-        if self.content_editing_id.is_some()
+        self.content_editing_id.is_some()
             && self.content_input.update(cx, |s, cx| {
                 gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
             })
-        {
-            return true;
-        }
-        self.vault_ui.has_ime_composition(window, cx)
     }
 
     fn handle_capture_key_down(
@@ -1563,14 +1312,6 @@ impl HistoryPanel {
                 cx.stop_propagation();
                 return;
             }
-            if self.vault_ui.editor_open {
-                self.vault_ui.editor_open = false;
-                let search_focus = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&search_focus, cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
             if self.content_editing_id.is_some() {
                 self.close_content_editor(window, cx);
                 cx.stop_propagation();
@@ -1578,27 +1319,6 @@ impl HistoryPanel {
             }
             if self.alias_editing_id.is_some() || self.group_editing_id.is_some() {
                 self.close_note_and_group_editor(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            let pass_focused = self
-                .vault_ui
-                .passphrase_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window);
-            if pass_focused {
-                let has_val = !self.vault_ui.passphrase_input.read(cx).value().is_empty();
-                if has_val {
-                    self.vault_ui
-                        .passphrase_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                } else {
-                    self.active_tab = FilterTab::All;
-                    let search_focus = self.search_input.read(cx).focus_handle(cx);
-                    window.focus(&search_focus, cx);
-                    self.refresh_items_with_scroll(cx, true);
-                }
                 cx.stop_propagation();
                 return;
             }
@@ -1723,7 +1443,7 @@ impl HistoryPanel {
             }
             "t" if secondary => {
                 if let Some(idx) = self.active_index
-                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+                    && let Some(summary) = self.rows.get(idx)
                 {
                     (self.on_request)(PanelRequest::PinToScreen(summary.id));
                 }
@@ -1743,22 +1463,6 @@ impl HistoryPanel {
             }
             "g" if secondary => {
                 self.begin_group_edit(window, cx);
-                cx.stop_propagation();
-            }
-            "n" if secondary => {
-                self.active_tab = FilterTab::Accounts;
-                let cfg = self.runtime.snapshot_config();
-                if self
-                    .runtime
-                    .vault
-                    .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
-                {
-                    if self.is_slim {
-                        self.toggle_compact(window, cx);
-                    }
-                    self.vault_ui.open_new(window, cx);
-                }
-                self.refresh_items_with_scroll(cx, true);
                 cx.stop_propagation();
             }
             "delete" | "backspace" if secondary || mods.alt => {
@@ -1850,45 +1554,9 @@ impl Render for HistoryPanel {
         } else {
             self.is_slim
         };
-        let is_accounts = self.active_tab == FilterTab::Accounts;
 
         let copied_badge = self.current_copied_label();
         let is_paused = self.runtime.is_paused();
-        let vault_unlocked = self
-            .runtime
-            .vault
-            .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes);
-        if !vault_unlocked
-            && (self.selected_vault.is_some()
-                || self.rows.iter().any(|r| matches!(r, RowEntry::Vault(_))))
-        {
-            self.selected_vault = None;
-            self.vault_ui.reveal_password = false;
-            self.vault_ui.confirm_delete_id = None;
-            if is_accounts {
-                self.rows = Rc::from([]);
-                self.total_count = 0;
-                self.active_index = None;
-            } else {
-                let filtered: Vec<RowEntry> = self
-                    .rows
-                    .iter()
-                    .filter(|r| !matches!(r, RowEntry::Vault(_)))
-                    .cloned()
-                    .collect();
-                self.rows = Rc::from(filtered);
-                if let Some(idx) = self.active_index
-                    && idx >= self.rows.len()
-                {
-                    self.active_index = self.rows.len().checked_sub(1);
-                }
-            }
-            self.list_state
-                .reset_with_uniform_height(self.rows.len(), px(cfg.scaled_list_row_stride()));
-            if self.is_slim {
-                (self.on_request)(PanelRequest::HoverPreview(None));
-            }
-        }
 
         let show_right = if is_drawer_morphing {
             drawer_t > 0.001
@@ -1900,7 +1568,6 @@ impl Render for HistoryPanel {
         } else {
             FilterTab::ALL_SLIM
         };
-        let show_slim_locked_vault = !show_right && is_accounts && !vault_unlocked;
         let body_gap = if show_right {
             lerp_f32(0.0, 10.0, drawer_t)
         } else {
@@ -1913,11 +1580,7 @@ impl Render for HistoryPanel {
             1.0
         };
 
-        let count_text = if is_accounts {
-            t!("vault.count_entries", count = self.total_count).to_string()
-        } else {
-            t!("search.count_items", count = self.total_count).to_string()
-        };
+        let count_text = t!("search.count_items", count = self.total_count).to_string();
 
         let cached_image = self.selected_item.as_ref().and_then(|item| {
             self.cached_image
@@ -1938,10 +1601,8 @@ impl Render for HistoryPanel {
         let list_weak = cx.weak_entity();
         let window_pinned = self.window_pinned;
 
-        let mut right_pane = if show_right || show_slim_locked_vault {
+        let right_pane = if show_right {
             Some(self.build_right_pane(
-                vault_unlocked,
-                &cfg,
                 cached_image,
                 copied_badge.as_deref(),
                 &palette,
@@ -1956,23 +1617,19 @@ impl Render for HistoryPanel {
 
         let footer_hint = if self.active_group.is_some() {
             t!("groups.filter_active_hint").to_string()
-        } else if is_accounts {
-            t!("footer.vault_hint").to_string()
         } else if slim_visual {
             t!("footer.slim_hint").to_string()
         } else {
             t!("footer.dual_hint").to_string()
         };
 
-        let status_dot_color = if is_paused || (is_accounts && !vault_unlocked) {
+        let status_dot_color = if is_paused {
             palette.accent_amber
         } else {
             palette.accent_green
         };
         let status_label = if is_paused {
             t!("footer.paused").to_string()
-        } else if is_accounts {
-            t!("footer.vault_encrypted").to_string()
         } else if slim_visual {
             t!("footer.docked_right").to_string()
         } else {
@@ -2001,7 +1658,7 @@ impl Render for HistoryPanel {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // 1. Topbar (full-width search input + borderless icon actions)
+            // 1. Topbar (Spotlight-proportioned search field + borderless icon actions)
             .child(
                 div()
                     .w_full()
@@ -2016,24 +1673,24 @@ impl Render for HistoryPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h(px(spx(ui_scale, 26.0)))
-                            .rounded(px(8.0))
+                            .h(px(spx(ui_scale, 29.0)))
+                            .rounded(px(9.5))
                             .bg(palette.bg_input)
-                            .px(px(10.0))
+                            .px(px(10.5))
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
+                            .gap(px(7.5))
                             .child(app_icon(
                                 AppIcon::Search,
-                                spx(ui_scale, lerp_f32(12.0, 13.0, drawer_t)),
+                                spx(ui_scale, lerp_f32(12.5, 13.5, drawer_t)),
                                 palette.text_muted,
                             ))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(spx(ui_scale, 11.5)))
-                                    .line_height(px(spx(ui_scale, 15.0)))
+                                    .text_size(px(spx(ui_scale, 12.0)))
+                                    .line_height(px(spx(ui_scale, 15.5)))
                                     .child(input_shield(
                                         "history-search-shield",
                                         Input::new(&self.search_input)
@@ -2041,7 +1698,7 @@ impl Render for HistoryPanel {
                                             .bordered(false)
                                             .focus_bordered(false)
                                             .cleanable(true)
-                                            .text_size(px(spx(ui_scale, 11.5)))
+                                            .text_size(px(spx(ui_scale, 12.0)))
                                             .into_any_element(),
                                     )),
                             ),
@@ -2052,35 +1709,6 @@ impl Render for HistoryPanel {
                             .items_center()
                             .gap(px(lerp_f32(2.0, 4.0, drawer_t)))
                             .flex_shrink_0()
-                            .when(is_accounts, |el| {
-                                el.child(clean_topbar_icon_btn(
-                                    "btn-new-account",
-                                    AppIcon::Plus,
-                                    palette.accent_blue,
-                                    Some(palette.accent_blue_soft),
-                                    &palette,
-                                    drawer_t,
-                                    cx.listener(|this, _, window, cx| {
-                                        if this.is_slim {
-                                            this.toggle_compact(window, cx);
-                                        }
-                                        if this.runtime.vault.is_unlocked(
-                                            this.runtime.snapshot_config().vault_unlock_policy,
-                                            this.runtime.snapshot_config().vault_timeout_minutes,
-                                        ) {
-                                            this.vault_ui.open_new(window, cx);
-                                            cx.notify();
-                                        } else {
-                                            let focus = this
-                                                .vault_ui
-                                                .passphrase_input
-                                                .read(cx)
-                                                .focus_handle(cx);
-                                            window.focus(&focus, cx);
-                                        }
-                                    }),
-                                ))
-                            })
                             .child(pin_window_topbar_btn(
                                 "btn-pin-window",
                                 window_pinned,
@@ -2105,19 +1733,17 @@ impl Render for HistoryPanel {
                                     this.toggle_compact(window, cx);
                                 }),
                             ))
-                            .when(!(!show_right && is_accounts), |el| {
-                                el.child(clean_topbar_icon_btn(
-                                    "btn-settings",
-                                    AppIcon::Settings,
-                                    palette.text_secondary,
-                                    None,
-                                    &palette,
-                                    drawer_t,
-                                    cx.listener(|this, _, _, _| {
-                                        (this.on_request)(PanelRequest::OpenSettings);
-                                    }),
-                                ))
-                            })
+                            .child(clean_topbar_icon_btn(
+                                "btn-settings",
+                                AppIcon::Settings,
+                                palette.text_secondary,
+                                None,
+                                &palette,
+                                drawer_t,
+                                cx.listener(|this, _, _, _| {
+                                    (this.on_request)(PanelRequest::OpenSettings);
+                                }),
+                            ))
                             .child(clean_topbar_icon_btn(
                                 "btn-close",
                                 AppIcon::Close,
@@ -2155,30 +1781,30 @@ impl Render for HistoryPanel {
                                 div()
                                     .id(SharedString::from(format!("tab-{}", tab.i18n_key())))
                                     .cursor_pointer()
-                                    .px(px(lerp_f32(8.0, 9.0, drawer_t)))
-                                    .py(px(3.0))
-                                    .rounded(px(7.0))
+                                    .px(px(lerp_f32(8.5, 9.5, drawer_t)))
+                                    .py(px(3.5))
+                                    .rounded(px(7.5))
                                     .when(is_drawer_morphing && is_extra_tab, |el| {
                                         el.opacity(extra_chrome_opacity)
                                     })
                                     .bg(if active {
-                                        palette.bg_selected
+                                        palette.accent_blue_soft
                                     } else {
                                         gpui_kit::transparent_black()
                                     })
                                     .hover(|s| {
-                                        s.bg(if active {
-                                            palette.bg_selected_hover()
+                                        if active {
+                                            s.bg(palette.accent_blue_soft_hover())
                                         } else {
-                                            palette.bg_hover
-                                        })
+                                            s.bg(palette.bg_hover).text_color(palette.text_primary)
+                                        }
                                     })
                                     .flex()
                                     .items_center()
                                     .text_size(px(spx(ui_scale, 11.0)))
                                     .line_height(px(spx(ui_scale, 14.0)))
                                     .font_weight(if active {
-                                        FontWeight::MEDIUM
+                                        ui_weight_bold()
                                     } else {
                                         FontWeight::NORMAL
                                     })
@@ -2250,52 +1876,49 @@ impl Render for HistoryPanel {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .when(!is_accounts, |row| {
-                                    row.child(
-                                        div()
-                                            .id("filter-group-dropdown-btn")
-                                            .cursor_pointer()
-                                            .px(px(8.0))
-                                            .py(px(2.5))
-                                            .rounded(px(6.0))
-                                            .bg(if group_active {
-                                                palette.accent_blue_soft
+                                .child(
+                                    div()
+                                        .id("filter-group-dropdown-btn")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(2.5))
+                                        .rounded(px(6.0))
+                                        .bg(if group_active {
+                                            palette.accent_blue_soft
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if group_active {
+                                                palette.accent_blue_soft_hover()
                                             } else {
-                                                gpui_kit::transparent_black()
+                                                palette.bg_hover
                                             })
-                                            .hover(|s| {
-                                                s.bg(if group_active {
-                                                    palette.accent_blue_soft_hover()
-                                                } else {
-                                                    palette.bg_hover
-                                                })
-                                            })
-                                            .text_size(px(10.0))
-                                            .line_height(px(13.0))
-                                            .font_weight(if group_active {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if group_active {
-                                                palette.accent_blue
-                                            } else {
-                                                palette.text_muted
-                                            })
-                                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                                reset_blind_drag_click_guard();
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !was_blind_drag_consumed() {
-                                                    this.context_menu = None;
-                                                    this.group_popover_open =
-                                                        !this.group_popover_open;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(group_btn_label),
-                                    )
-                                })
+                                        })
+                                        .text_size(px(10.0))
+                                        .line_height(px(13.0))
+                                        .font_weight(if group_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if group_active {
+                                            palette.accent_blue
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                            reset_blind_drag_click_guard();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !was_blind_drag_consumed() {
+                                                this.context_menu = None;
+                                                this.group_popover_open = !this.group_popover_open;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(group_btn_label),
+                                )
                                 .child(
                                     div()
                                         .id("filter-count-drag")
@@ -2332,17 +1955,13 @@ impl Render for HistoryPanel {
                             .when(!show_right, |el| el.flex_1().min_w_0())
                             .h_full()
                             .overflow_hidden()
-                            .child(if show_slim_locked_vault {
-                                right_pane
-                                    .take()
-                                    .unwrap_or_else(|| div().into_any_element())
-                            } else if slim_visual && rows_snapshot.is_empty() {
-                                render_slim_empty_state(is_accounts, &palette)
+                            .child(if slim_visual && rows_snapshot.is_empty() {
+                                render_slim_empty_state(&palette)
                             } else {
                                 let total_count_for_list = self.total_count;
                                 let fetch_limit_for_list = self.fetch_limit;
                                 list(self.list_state.clone(), move |ix, _window, cx| {
-                                    let Some(entry) = rows_snapshot.get(ix) else {
+                                    let Some(summary) = rows_snapshot.get(ix) else {
                                         return div().into_any_element();
                                     };
                                     if ix + 15 >= rows_snapshot.len()
@@ -2394,68 +2013,39 @@ impl Render for HistoryPanel {
                                             });
                                         });
 
-                                    match entry {
-                                        RowEntry::Clip(summary) => {
-                                            let thumb = if summary.kind == ClipKind::Image {
-                                                runtime_for_list
-                                                    .cached_image_thumb(summary.id)
-                                                    .map(|cached| cached.image)
-                                            } else {
-                                                None
-                                            };
-                                            let group_label = summary.group_id.and_then(|gid| {
-                                                groups_for_list
-                                                    .iter()
-                                                    .find(|g| g.id == gid)
-                                                    .map(|g| g.name.as_str())
-                                            });
-                                            let actions = ClipRowActions {
-                                                on_activate,
-                                                on_hover,
-                                                on_context_menu,
-                                            };
-                                            render_clip_row(
-                                                ClipRowProps {
-                                                    ix,
-                                                    summary,
-                                                    thumb,
-                                                    group_label,
-                                                    search_query: &search_query_for_list,
-                                                    is_active,
-                                                    is_pointer_hovered,
-                                                    slim_visual,
-                                                    ui_scale,
-                                                },
-                                                &list_palette,
-                                                actions,
-                                            )
-                                        }
-                                        RowEntry::Vault(v_entry) => {
-                                            let weak_del = list_weak.clone();
-                                            render_vault_list_row(
-                                                ix,
-                                                v_entry,
-                                                is_active,
-                                                is_pointer_hovered,
-                                                ui_scale,
-                                                &list_palette,
-                                                VaultRowActions {
-                                                    on_activate,
-                                                    on_hover,
-                                                    on_context_menu,
-                                                    on_quick_delete: Rc::new(move |id, cx| {
-                                                        let _ = weak_del.update(cx, |panel, cx| {
-                                                            let _ = panel
-                                                                .runtime
-                                                                .vault
-                                                                .delete_entry(id);
-                                                            panel.refresh_items(cx);
-                                                        });
-                                                    }),
-                                                },
-                                            )
-                                        }
-                                    }
+                                    let thumb = if summary.kind == ClipKind::Image {
+                                        runtime_for_list
+                                            .cached_image_thumb(summary.id)
+                                            .map(|cached| cached.image)
+                                    } else {
+                                        None
+                                    };
+                                    let group_label = summary.group_id.and_then(|gid| {
+                                        groups_for_list
+                                            .iter()
+                                            .find(|g| g.id == gid)
+                                            .map(|g| g.name.as_str())
+                                    });
+                                    let actions = ClipRowActions {
+                                        on_activate,
+                                        on_hover,
+                                        on_context_menu,
+                                    };
+                                    render_clip_row(
+                                        ClipRowProps {
+                                            ix,
+                                            summary,
+                                            thumb,
+                                            group_label,
+                                            search_query: &search_query_for_list,
+                                            is_active,
+                                            is_pointer_hovered,
+                                            slim_visual,
+                                            ui_scale,
+                                        },
+                                        &list_palette,
+                                        actions,
+                                    )
                                 })
                                 .size_full()
                                 .into_any_element()
@@ -2525,7 +2115,25 @@ impl Render for HistoryPanel {
                                     cx.notify();
                                 }
                             }))
-                            .child(div().size(px(6.0)).rounded(px(999.0)).bg(status_dot_color))
+                            .child(
+                                div()
+                                    .size(px(11.0))
+                                    .rounded(px(999.0))
+                                    .bg(if is_paused {
+                                        palette.accent_amber_soft
+                                    } else {
+                                        palette.accent_green_soft
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .size(px(5.5))
+                                            .rounded(px(999.0))
+                                            .bg(status_dot_color),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .text_size(px(10.0))
@@ -2548,7 +2156,7 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        if !self.group_popover_open || slim_visual || self.active_tab == FilterTab::Accounts {
+        if !self.group_popover_open || slim_visual {
             return None;
         }
 
@@ -2563,14 +2171,10 @@ impl HistoryPanel {
         let mut card = div()
             .id("group-popover-card")
             .occlude()
-            .absolute()
-            .right(px(28.0))
-            .top(px(68.0))
-            .w(px(172.0))
+            .w_full()
             .rounded(px(10.0))
             .bg(palette.bg_surface)
-            .shadow(palette.window_shadows())
-            .p(px(6.0))
+            .p(px(5.0))
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -2743,7 +2347,18 @@ impl HistoryPanel {
                         cx.notify();
                     }),
                 )
-                .child(card)
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(28.0))
+                        .top(px(68.0))
+                        .w(px(176.0))
+                        .rounded(px(11.0))
+                        .p(px(1.0))
+                        .bg(palette.surface_rim_bg())
+                        .shadow(palette.popover_shadows())
+                        .child(card),
+                )
                 .into_any_element(),
         )
     }
@@ -2756,7 +2371,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         let menu_state = self.context_menu.as_ref()?;
-        let row = self.rows.get(menu_state.row_index)?.clone();
+        let summary = self.rows.get(menu_state.row_index)?.clone();
 
         let cfg = self.runtime.snapshot_config();
         let win_w = if slim_visual {
@@ -2766,20 +2381,14 @@ impl HistoryPanel {
         };
         let win_h = cfg.scaled_window_height();
         let menu_w = 168.0_f32;
-        let item_count = match &row {
-            RowEntry::Clip(s) => {
-                // Base 8 items: paste, paste_plain, copy_only, pin_to_screen, favorite, alias, group, delete.
-                let mut count = 8usize;
-                if !s.ocr_text.trim().is_empty() {
-                    count += 1;
-                }
-                if matches!(s.kind, ClipKind::Text | ClipKind::RichText) {
-                    count += 1;
-                }
-                count
-            }
-            RowEntry::Vault(_) => 5,
-        };
+        // Base 8 items: paste, paste_plain, copy_only, pin_to_screen, favorite, alias, group, delete.
+        let mut item_count = 8usize;
+        if !summary.ocr_text.trim().is_empty() {
+            item_count += 1;
+        }
+        if matches!(summary.kind, ClipKind::Text | ClipKind::RichText) {
+            item_count += 1;
+        }
         let menu_h = context_menu_height(item_count);
 
         // Convert window-space click coordinates into the visual shell coordinate space
@@ -2789,251 +2398,159 @@ impl HistoryPanel {
         let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin;
         let (left, top) = clamp_context_menu_origin(raw_x, raw_y, win_w, win_h, menu_w, menu_h);
 
-        let mut card = div()
+        let id = summary.id;
+        let is_pinned = summary.is_pinned;
+        let ocr_text = summary.ocr_text.trim().to_owned();
+        let card = div()
             .id("context-menu-card")
             .occlude()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(menu_w))
-            .rounded(px(9.0))
+            .w_full()
+            .rounded(px(10.0))
             .bg(palette.bg_surface)
-            .shadow(palette.window_shadows())
             .p(px(CONTEXT_MENU_PAD_Y))
             .flex()
             .flex_col()
             .gap(px(CONTEXT_MENU_ITEM_GAP))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
-            });
-
-        match row {
-            RowEntry::Clip(summary) => {
-                let id = summary.id;
-                let is_pinned = summary.is_pinned;
-                let ocr_text = summary.ocr_text.trim().to_owned();
-                card = card
-                    .child(ctx_menu_item(
-                        "ctx-paste",
-                        IconName::CornerDownLeft,
-                        &t!("context_menu.paste"),
-                        palette.text_primary,
-                        palette,
-                        cx.listener(move |this, _, _, _| {
-                            this.context_menu = None;
-                            let _ = this.runtime.execute_paste(id, false, false);
-                            (this.on_request)(PanelRequest::AfterPaste);
-                        }),
-                    ))
-                    .child(ctx_menu_item(
-                        "ctx-paste-plain",
-                        IconName::FileText,
-                        &t!("context_menu.paste_plain"),
-                        palette.text_primary,
-                        palette,
-                        cx.listener(move |this, _, _, _| {
-                            this.context_menu = None;
-                            let _ = this.runtime.execute_paste(id, true, false);
-                            (this.on_request)(PanelRequest::AfterPaste);
-                        }),
-                    ))
-                    .child(ctx_menu_item(
-                        "ctx-copy-only",
-                        IconName::Copy,
-                        &t!("context_menu.copy_only"),
-                        palette.text_primary,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let _ = this.runtime.execute_paste(id, false, true);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(ctx_menu_item(
-                        "ctx-pin-screen",
-                        IconName::Pin,
-                        &t!("context_menu.pin_to_screen"),
-                        palette.accent_blue,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            (this.on_request)(PanelRequest::PinToScreen(id));
-                            cx.notify();
-                        }),
-                    ))
-                    .when(!ocr_text.is_empty(), |el| {
-                        let ocr_copy = ocr_text.clone();
-                        el.child(ctx_menu_item(
-                            "ctx-copy-ocr",
-                            IconName::ScanText,
-                            &t!("context_menu.copy_ocr"),
-                            palette.accent_purple,
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                let payload = clipboardx_model::ClipboardPayload::Text {
-                                    plain: ocr_copy.clone(),
-                                };
-                                let _ = PlatformBridge::write_clipboard(
-                                    this.runtime.platform.as_ref(),
-                                    &payload,
-                                );
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(ctx_menu_item(
-                        "ctx-favorite",
-                        if is_pinned {
-                            IconName::StarOff
-                        } else {
-                            IconName::Star
-                        },
-                        &if is_pinned {
-                            t!("context_menu.unfavorite")
-                        } else {
-                            t!("context_menu.favorite")
-                        },
-                        palette.text_primary,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let _ = this.runtime.service.toggle_pin(id);
-                            this.refresh_items(cx);
-                        }),
-                    ))
-                    .child(ctx_menu_item(
-                        "ctx-alias",
-                        IconName::Pencil,
-                        &t!("context_menu.edit_alias"),
+            })
+            .child(ctx_menu_item(
+                "ctx-paste",
+                IconName::CornerDownLeft,
+                &t!("context_menu.paste"),
+                palette.text_primary,
+                palette,
+                cx.listener(move |this, _, _, _| {
+                    this.context_menu = None;
+                    let _ = this.runtime.execute_paste(id, false, false);
+                    (this.on_request)(PanelRequest::AfterPaste);
+                }),
+            ))
+            .child(ctx_menu_item(
+                "ctx-paste-plain",
+                IconName::FileText,
+                &t!("context_menu.paste_plain"),
+                palette.text_primary,
+                palette,
+                cx.listener(move |this, _, _, _| {
+                    this.context_menu = None;
+                    let _ = this.runtime.execute_paste(id, true, false);
+                    (this.on_request)(PanelRequest::AfterPaste);
+                }),
+            ))
+            .child(ctx_menu_item(
+                "ctx-copy-only",
+                IconName::Copy,
+                &t!("context_menu.copy_only"),
+                palette.text_primary,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    let _ = this.runtime.execute_paste(id, false, true);
+                    cx.notify();
+                }),
+            ))
+            .child(ctx_menu_item(
+                "ctx-pin-screen",
+                IconName::Pin,
+                &t!("context_menu.pin_to_screen"),
+                palette.accent_blue,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    (this.on_request)(PanelRequest::PinToScreen(id));
+                    cx.notify();
+                }),
+            ))
+            .when(!ocr_text.is_empty(), |el| {
+                let ocr_copy = ocr_text.clone();
+                el.child(ctx_menu_item(
+                    "ctx-copy-ocr",
+                    IconName::ScanText,
+                    &t!("context_menu.copy_ocr"),
+                    palette.accent_purple,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        let payload = clipboardx_model::ClipboardPayload::Text {
+                            plain: ocr_copy.clone(),
+                        };
+                        let _ =
+                            PlatformBridge::write_clipboard(this.runtime.platform.as_ref(), &payload);
+                        cx.notify();
+                    }),
+                ))
+            })
+            .child(ctx_menu_item(
+                "ctx-favorite",
+                if is_pinned {
+                    IconName::StarOff
+                } else {
+                    IconName::Star
+                },
+                &if is_pinned {
+                    t!("context_menu.unfavorite")
+                } else {
+                    t!("context_menu.favorite")
+                },
+                palette.text_primary,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    let _ = this.runtime.service.toggle_pin(id);
+                    this.refresh_items(cx);
+                }),
+            ))
+            .child(ctx_menu_item(
+                "ctx-alias",
+                IconName::Pencil,
+                &t!("context_menu.edit_alias"),
+                palette.text_primary,
+                palette,
+                cx.listener(|this, _, win, cx| {
+                    this.context_menu = None;
+                    this.begin_alias_edit(win, cx);
+                }),
+            ))
+            .child(ctx_menu_item(
+                "ctx-group",
+                IconName::Folder,
+                &t!("context_menu.assign_group"),
+                palette.text_primary,
+                palette,
+                cx.listener(|this, _, win, cx| {
+                    this.context_menu = None;
+                    this.begin_group_edit(win, cx);
+                }),
+            ))
+            .when(
+                matches!(summary.kind, ClipKind::Text | ClipKind::RichText),
+                |el| {
+                    el.child(ctx_menu_item(
+                        "ctx-edit-content",
+                        IconName::FileCode,
+                        "编辑内容",
                         palette.text_primary,
                         palette,
                         cx.listener(|this, _, win, cx| {
                             this.context_menu = None;
-                            this.begin_alias_edit(win, cx);
+                            this.begin_content_edit(win, cx);
                         }),
                     ))
-                    .child(ctx_menu_item(
-                        "ctx-group",
-                        IconName::Folder,
-                        &t!("context_menu.assign_group"),
-                        palette.text_primary,
-                        palette,
-                        cx.listener(|this, _, win, cx| {
-                            this.context_menu = None;
-                            this.begin_group_edit(win, cx);
-                        }),
-                    ))
-                    .when(
-                        matches!(summary.kind, ClipKind::Text | ClipKind::RichText),
-                        |el| {
-                            el.child(ctx_menu_item(
-                                "ctx-edit-content",
-                                IconName::FileCode,
-                                "编辑内容",
-                                palette.text_primary,
-                                palette,
-                                cx.listener(|this, _, win, cx| {
-                                    this.context_menu = None;
-                                    this.begin_content_edit(win, cx);
-                                }),
-                            ))
-                        },
-                    )
-                    .child(ctx_menu_item(
-                        "ctx-del",
-                        IconName::Trash,
-                        &t!("context_menu.delete"),
-                        palette.accent_red,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let _ = this.runtime.service.delete_item(id);
-                            this.refresh_items(cx);
-                        }),
-                    ));
-            }
-            RowEntry::Vault(entry) => {
-                let e_full = entry.clone();
-                let e_user = entry.clone();
-                let e_pass = entry.clone();
-                let e_edit = entry.clone();
-                let eid = entry.id;
-                card = card
-                    .child(ctx_menu_item(
-                        "ctx-v-autofill",
-                        IconName::Zap,
-                        &t!("context_menu.autofill"),
-                        palette.accent_blue,
-                        palette,
-                        cx.listener(move |this, _, _, _| {
-                            this.context_menu = None;
-                            this.runtime.execute_vault_autofill(
-                                e_full.clone(),
-                                AutofillAction::FullSequence,
-                            );
-                            (this.on_request)(PanelRequest::AfterPaste);
-                        }),
-                    ))
-                    .child(ctx_menu_item(
-                        "ctx-v-user",
-                        IconName::User,
-                        &t!("context_menu.paste_user"),
-                        palette.text_primary,
-                        palette,
-                        cx.listener(move |this, _, _, _| {
-                            this.context_menu = None;
-                            this.runtime.execute_vault_autofill(
-                                e_user.clone(),
-                                AutofillAction::UsernameOnly,
-                            );
-                            (this.on_request)(PanelRequest::AfterPaste);
-                        }),
-                    ))
-                    .child(ctx_menu_item(
-                        "ctx-v-pass",
-                        IconName::KeyRound,
-                        &t!("context_menu.paste_pass"),
-                        palette.text_primary,
-                        palette,
-                        cx.listener(move |this, _, _, _| {
-                            this.context_menu = None;
-                            this.runtime.execute_vault_autofill(
-                                e_pass.clone(),
-                                AutofillAction::PasswordOnly,
-                            );
-                            (this.on_request)(PanelRequest::AfterPaste);
-                        }),
-                    ))
-                    .child(ctx_menu_item(
-                        "ctx-v-edit",
-                        IconName::Pencil,
-                        &t!("context_menu.edit_vault"),
-                        palette.text_primary,
-                        palette,
-                        cx.listener(move |this, _, win, cx| {
-                            this.context_menu = None;
-                            if this.is_slim {
-                                this.toggle_compact(win, cx);
-                            }
-                            this.vault_ui.open_edit(&e_edit, win, cx);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(ctx_menu_item(
-                        "ctx-v-del",
-                        IconName::Trash,
-                        &t!("context_menu.delete"),
-                        palette.accent_red,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let _ = this.runtime.vault.delete_entry(eid);
-                            this.refresh_items(cx);
-                        }),
-                    ));
-            }
-        }
+                },
+            )
+            .child(ctx_menu_item(
+                "ctx-del",
+                IconName::Trash,
+                &t!("context_menu.delete"),
+                palette.accent_red,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    let _ = this.runtime.service.delete_item(id);
+                    this.refresh_items(cx);
+                }),
+            ));
 
         Some(
             div()
@@ -3055,15 +2572,24 @@ impl HistoryPanel {
                         cx.notify();
                     }),
                 )
-                .child(card)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(menu_w))
+                        .rounded(px(11.0))
+                        .p(px(1.0))
+                        .bg(palette.surface_rim_bg())
+                        .shadow(palette.popover_shadows())
+                        .child(card),
+                )
                 .into_any_element(),
         )
     }
 
     fn build_right_pane(
         &self,
-        vault_unlocked: bool,
-        cfg: &clipboardx_model::AppConfig,
         cached_image: Option<Arc<Image>>,
         copied_badge: Option<&str>,
         palette: &ThemePalette,
@@ -3077,242 +2603,6 @@ impl HistoryPanel {
         // Unified note (alias) and group assignment card.
         if let Some(target_item_id) = self.alias_editing_id.or(self.group_editing_id) {
             return self.render_note_and_group_card(target_item_id, palette, cx);
-        }
-
-        let is_vault_context = self.active_tab == FilterTab::Accounts
-            || self.vault_ui.editor_open
-            || self.selected_vault.is_some();
-
-        if is_vault_context {
-            let weak_unlock = cx.weak_entity();
-            let weak_trusted = cx.weak_entity();
-            let weak_reset = cx.weak_entity();
-            let weak_lock = cx.weak_entity();
-            let weak_reveal = cx.weak_entity();
-            let weak_submit = cx.weak_entity();
-            let weak_edit = cx.weak_entity();
-            let weak_del = cx.weak_entity();
-            let weak_save = cx.weak_entity();
-            let weak_cancel = cx.weak_entity();
-            let weak_ed_sub = cx.weak_entity();
-            let rt_autofill = Rc::clone(&self.runtime);
-            let req_hide = Rc::clone(&self.on_request);
-
-            let callbacks = VaultCallbacks {
-                on_unlock_passphrase: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_unlock.update(cx, |p, cx| {
-                        p.submit_vault_unlock_passphrase(window, cx);
-                    });
-                }),
-                on_unlock_trusted: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_trusted.update(cx, |p, cx| {
-                        p.runtime.update_config(|c| {
-                            c.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
-                        });
-                        match p
-                            .runtime
-                            .vault
-                            .try_unlock_trusted(VaultUnlockPolicy::TrustedDeviceNoPrompt)
-                        {
-                            Ok(true) => {
-                                p.vault_ui.unlock_error = None;
-                                p.vault_ui.unlock_key_mismatch = false;
-                                let sf = p.search_input.read(cx).focus_handle(cx);
-                                window.focus(&sf, cx);
-                                p.refresh_items(cx);
-                            }
-                            Ok(false) => {
-                                p.vault_has_passphrase = p.runtime.vault.has_passphrase_envelope();
-                                p.vault_ui.unlock_key_mismatch = !p.vault_has_passphrase;
-                                p.vault_ui.unlock_error = Some(if p.vault_ui.unlock_key_mismatch {
-                                    t!("vault.key_mismatch").to_string()
-                                } else {
-                                    t!("vault.unlock_hint").to_string()
-                                });
-                                cx.notify();
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                tracing::warn!(error = %msg, "trusted vault unlock failed");
-                                p.vault_ui.unlock_key_mismatch = true;
-                                p.vault_ui.unlock_error =
-                                    Some(t!("vault.key_mismatch").to_string());
-                                cx.notify();
-                            }
-                        }
-                    });
-                }),
-                on_reset_vault: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_reset.update(cx, |p, cx| {
-                        if let Err(err) = p.runtime.vault.reset_vault() {
-                            tracing::warn!(error = %err, "vault reset failed");
-                            p.vault_ui.unlock_error = Some(err.to_string());
-                            cx.notify();
-                            return;
-                        }
-                        p.vault_ui.unlock_error = None;
-                        p.vault_ui.unlock_key_mismatch = false;
-                        p.vault_ui
-                            .passphrase_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        p.refresh_items(cx);
-                    });
-                }),
-                on_lock: Rc::new(move |cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_lock.update(cx, |p, cx| {
-                        p.runtime.vault.lock();
-                        p.refresh_items(cx);
-                    });
-                }),
-                on_autofill: Rc::new(move |entry, action| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    rt_autofill.execute_vault_autofill(entry, action);
-                    req_hide(PanelRequest::AfterPaste);
-                }),
-                on_toggle_reveal: Rc::new(move |cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_reveal.update(cx, |p, cx| {
-                        p.vault_ui.reveal_password = !p.vault_ui.reveal_password;
-                        cx.notify();
-                    });
-                }),
-                on_toggle_entry_submit: Rc::new(move |id: VaultEntryId, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_submit.update(cx, |p, cx| {
-                        let _ = p.runtime.vault.toggle_auto_submit(id);
-                        p.refresh_items(cx);
-                    });
-                }),
-                on_edit_entry: Rc::new(move |entry, window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_edit.update(cx, |p, cx| {
-                        p.vault_ui.open_edit(&entry, window, cx);
-                        cx.notify();
-                    });
-                }),
-                on_delete_entry: Rc::new(move |id, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_del.update(cx, |p, cx| {
-                        if p.vault_ui.confirm_delete_id == Some(id) {
-                            p.vault_ui.confirm_delete_id = None;
-                            p.vault_delete_confirm_task = None;
-                            let _ = p.runtime.vault.delete_entry(id);
-                            p.refresh_items(cx);
-                        } else {
-                            p.vault_ui.confirm_delete_id = Some(id);
-                            cx.notify();
-                            p.vault_delete_confirm_task = Some(cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(Duration::from_secs(3)).await;
-                                let _ = this.update(cx, |panel, cx| {
-                                    if panel.vault_ui.confirm_delete_id == Some(id) {
-                                        panel.vault_ui.confirm_delete_id = None;
-                                        cx.notify();
-                                    }
-                                });
-                            }));
-                        }
-                    });
-                }),
-                on_save_editor: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_save.update(cx, |p, cx| {
-                        p.save_vault_editor(window, cx);
-                    });
-                }),
-                on_cancel_editor: Rc::new(move |cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_cancel.update(cx, |p, cx| {
-                        p.vault_ui.editor_open = false;
-                        cx.notify();
-                    });
-                }),
-                on_toggle_editor_submit: Rc::new(move |cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_ed_sub.update(cx, |p, cx| {
-                        p.vault_ui.editor_auto_submit = !p.vault_ui.editor_auto_submit;
-                        cx.notify();
-                    });
-                }),
-                on_toggle_passphrase_mask: Rc::new({
-                    let weak_pm = cx.weak_entity();
-                    move |window, cx| {
-                        if was_blind_drag_consumed() {
-                            return;
-                        }
-                        let _ = weak_pm.update(cx, |p, cx| {
-                            p.vault_ui.toggle_passphrase_mask(window, cx);
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_toggle_editor_pass_mask: Rc::new({
-                    let weak_em = cx.weak_entity();
-                    move |window, cx| {
-                        if was_blind_drag_consumed() {
-                            return;
-                        }
-                        let _ = weak_em.update(cx, |p, cx| {
-                            p.vault_ui.toggle_editor_pass_mask(window, cx);
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_generate_password: Rc::new({
-                    let weak_gen = cx.weak_entity();
-                    move |window, cx| {
-                        if was_blind_drag_consumed() {
-                            return;
-                        }
-                        let _ = weak_gen.update(cx, |p, cx| {
-                            p.vault_ui.fill_generated_password(window, cx);
-                            cx.notify();
-                        });
-                    }
-                }),
-            };
-
-            let editor_password_snapshot = self.vault_ui.pass_input.read(cx).value().to_string();
-            return render_vault_right_pane(
-                VaultPaneProps {
-                    vault_unlocked,
-                    vault_initialized: self.vault_initialized,
-                    has_passphrase: self.vault_has_passphrase,
-                    policy: cfg.vault_unlock_policy,
-                    selected_entry: self.selected_vault.as_ref(),
-                    editor_password_value: &editor_password_snapshot,
-                },
-                &self.vault_ui,
-                palette,
-                &callbacks,
-            );
         }
 
         let runtime_copy = Rc::clone(&self.runtime);
@@ -3909,9 +3199,11 @@ impl HistoryPanel {
                                     .id("alias-save-btn")
                                     .cursor_pointer()
                                     .px(px(13.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
+                                    .py(px(5.5))
+                                    .rounded(px(7.5))
                                     .bg(palette.accent_blue)
+                                    .hover(|s| s.bg(palette.accent_blue_hover()))
+                                    .shadow(palette.primary_cta_shadow())
                                     .text_size(px(11.0))
                                     .line_height(px(15.0))
                                     .font_weight(FontWeight::MEDIUM)
@@ -4154,9 +3446,11 @@ impl HistoryPanel {
                             .id("content-edit-save-paste")
                             .cursor_pointer()
                             .px(px(13.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
+                            .py(px(5.5))
+                            .rounded(px(7.5))
                             .bg(palette.accent_blue)
+                            .hover(|s| s.bg(palette.accent_blue_hover()))
+                            .shadow(palette.primary_cta_shadow())
                             .text_size(px(11.0))
                             .line_height(px(15.0))
                             .font_weight(FontWeight::MEDIUM)
@@ -4268,18 +3562,22 @@ fn render_clip_row(
         let swatch = extract_color_swatch_hsla(&summary.preview_text, &summary.meta_json)
             .unwrap_or(palette.accent_blue);
         div()
-            .size(px(22.0))
+            .size(px(24.0))
+            .rounded(px(6.5))
+            .bg(palette.keycap_bg(is_active))
+            .shadow(palette.keycap_shadow())
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .child(div().size(px(16.0)).rounded(px(5.0)).bg(swatch))
+            .child(div().size(px(16.0)).rounded(px(4.5)).bg(swatch))
             .into_any_element()
     } else if summary.kind == ClipKind::Image {
         div()
-            .size(px(22.0))
-            .rounded(px(5.0))
-            .bg(palette.bg_elevated)
+            .size(px(24.0))
+            .rounded(px(6.5))
+            .bg(palette.accent_purple_soft)
+            .shadow(palette.keycap_shadow())
             .overflow_hidden()
             .flex_shrink_0()
             .flex()
@@ -4291,30 +3589,58 @@ fn render_clip_row(
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
             } else {
-                kit_icon(IconName::Image, 12.0, palette.text_muted)
+                kit_icon(IconName::Image, 12.5, palette.accent_purple)
             })
             .into_any_element()
     } else {
-        let ic = match summary.kind {
-            ClipKind::Files => AppIcon::File,
+        let (ic, badge_bg, badge_fg) = match summary.kind {
+            ClipKind::Files => (
+                AppIcon::File,
+                palette.keycap_bg(is_active),
+                if is_active {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                },
+            ),
             _ => match summary.subtype {
-                SmartSubtype::Code | SmartSubtype::Json | SmartSubtype::Jwt => AppIcon::Code,
-                SmartSubtype::Url => AppIcon::Link,
-                _ => AppIcon::Text,
+                SmartSubtype::Json => (AppIcon::Code, palette.accent_green_soft, palette.accent_green),
+                SmartSubtype::Code => (
+                    AppIcon::Code,
+                    palette.accent_purple_soft,
+                    palette.accent_purple,
+                ),
+                SmartSubtype::Jwt | SmartSubtype::Timestamp => (
+                    AppIcon::Key,
+                    palette.accent_amber_soft,
+                    palette.accent_amber,
+                ),
+                SmartSubtype::Url => (AppIcon::Link, palette.accent_blue_soft, palette.accent_blue),
+                SmartSubtype::Base64 => (
+                    AppIcon::Code,
+                    palette.accent_purple_soft,
+                    palette.accent_purple,
+                ),
+                SmartSubtype::Color | SmartSubtype::Plain => (
+                    AppIcon::Text,
+                    palette.keycap_bg(is_active),
+                    if is_active {
+                        palette.accent_blue
+                    } else {
+                        palette.text_secondary
+                    },
+                ),
             },
         };
-        let fg = if is_active {
-            palette.text_primary
-        } else {
-            palette.text_muted
-        };
         div()
-            .size(px(22.0))
+            .size(px(24.0))
+            .rounded(px(6.5))
+            .bg(badge_bg)
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .child(app_icon(ic, 14.0, fg))
+            .child(app_icon(ic, 12.5, badge_fg))
             .into_any_element()
     };
 
@@ -4386,28 +3712,14 @@ fn render_clip_row(
             div()
                 .relative()
                 .size_full()
-                .rounded(px(9.0))
+                .rounded(px(LayoutSpec::LIST_ROW_RADIUS))
                 .bg(row_bg)
-                .px(px(10.0))
+                .px(px(9.0))
                 .py(px(6.0))
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
-                .when(is_active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left(px(2.5))
-                            .top_0()
-                            .bottom_0()
-                            .my_auto()
-                            .w(px(2.5))
-                            .h(px(18.0))
-                            .rounded(px(99.0))
-                            .bg(palette.accent_blue),
-                    )
-                })
+                .gap(px(9.0))
                 .child(left_slot)
                 .child(
                     div()
@@ -4440,33 +3752,48 @@ fn render_clip_row(
                         .flex()
                         .items_center()
                         .gap(px(5.0))
-                        .child(
+                        .child(if show_paste_action {
+                            div()
+                                .px(px(6.5))
+                                .py(px(2.0))
+                                .rounded(px(5.5))
+                                .bg(palette.accent_blue_soft)
+                                .text_size(px(9.5))
+                                .line_height(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_blue)
+                                .child(right_tag)
+                                .into_any_element()
+                        } else {
                             div()
                                 .text_size(px(10.0))
                                 .line_height(px(13.0))
-                                .font_weight(if show_paste_action {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if show_paste_action {
-                                    palette.accent_blue
-                                } else {
-                                    palette.text_muted
-                                })
-                                .child(right_tag),
-                        )
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(palette.text_muted)
+                                .child(right_tag)
+                                .into_any_element()
+                        })
                         .when(!show_paste_action && ix < 9, |el| {
                             el.child(
                                 div()
-                                    .px(px(3.5))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette.bg_elevated)
+                                    .min_w(px(18.0))
+                                    .h(px(16.0))
+                                    .px(px(4.0))
+                                    .rounded(px(4.5))
+                                    .bg(palette.keycap_bg(is_active))
+                                    .shadow(palette.keycap_shadow())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .font_family(mono_font_family())
                                     .text_size(px(8.5))
                                     .line_height(px(11.0))
-                                    .text_color(palette.text_muted)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_active {
+                                        palette.text_secondary
+                                    } else {
+                                        palette.text_muted
+                                    })
                                     .child(format!("^{}", ix + 1)),
                             )
                         }),
@@ -4482,8 +3809,8 @@ fn pin_window_topbar_btn(
     drawer_t: f32,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let box_sz = lerp_f32(24.0, 26.0, drawer_t);
-    let ic_sz = lerp_f32(12.0, 13.0, drawer_t);
+    let box_sz = lerp_f32(25.0, 27.0, drawer_t);
+    let ic_sz = lerp_f32(12.5, 13.5, drawer_t);
     let fg = if pinned {
         palette.accent_blue
     } else {
@@ -4499,14 +3826,14 @@ fn pin_window_topbar_btn(
         .cursor_pointer()
         .size(px(box_sz))
         .flex_shrink_0()
-        .rounded(px(7.0))
+        .rounded(px(8.0))
         .bg(bg)
         .hover(|s| {
-            s.bg(if pinned {
-                palette.accent_blue_soft_hover()
+            if pinned {
+                s.bg(palette.accent_blue_soft_hover())
             } else {
-                palette.bg_hover
-            })
+                s.bg(palette.bg_hover)
+            }
         })
         .flex()
         .items_center()
@@ -4532,22 +3859,25 @@ fn clean_topbar_icon_btn(
     drawer_t: f32,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let box_sz = lerp_f32(24.0, 26.0, drawer_t);
-    let ic_sz = lerp_f32(12.0, 13.0, drawer_t);
+    let box_sz = lerp_f32(25.0, 27.0, drawer_t);
+    let ic_sz = lerp_f32(12.5, 13.5, drawer_t);
     let has_accent_bg = bg_opt.is_some();
+    let is_close = icon == AppIcon::Close;
     div()
         .id(id)
         .cursor_pointer()
         .size(px(box_sz))
         .flex_shrink_0()
-        .rounded(px(7.0))
+        .rounded(px(8.0))
         .bg(bg_opt.unwrap_or_else(gpui_kit::transparent_black))
         .hover(|s| {
-            s.bg(if has_accent_bg {
-                palette.accent_blue_soft_hover()
+            if has_accent_bg {
+                s.bg(palette.accent_blue_soft_hover())
+            } else if is_close {
+                s.bg(palette.accent_red_soft())
             } else {
-                palette.bg_hover
-            })
+                s.bg(palette.bg_hover)
+            }
         })
         .flex()
         .items_center()
@@ -4606,69 +3936,59 @@ fn ctx_menu_item(
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let is_destructive = fg == palette.accent_red;
     div()
         .id(id)
         .cursor_pointer()
         .w_full()
         .h(px(CONTEXT_MENU_ITEM_H))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(palette.bg_hover))
+        .px(px(8.5))
+        .rounded(px(6.5))
+        .hover(|s| {
+            s.bg(if is_destructive {
+                palette.accent_red_soft()
+            } else {
+                palette.bg_hover
+            })
+        })
         .flex()
         .items_center()
-        .gap(px(7.0))
+        .gap(px(7.5))
         .text_size(px(11.0))
         .line_height(px(14.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .on_click(on_click)
-        .child(kit_icon(icon, 11.0, fg))
+        .child(kit_icon(icon, 11.5, fg))
         .child(label.to_owned())
         .into_any_element()
 }
 
-fn render_slim_empty_state(is_accounts: bool, palette: &ThemePalette) -> AnyElement {
-    let (badge, badge_bg, badge_fg, title, hint) = if is_accounts {
-        (
-            "KEY",
-            palette.accent_amber_soft,
-            palette.accent_amber,
-            t!("vault.empty_title").to_string(),
-            t!("vault.empty_hint").to_string(),
-        )
-    } else {
-        (
-            "CX",
-            palette.bg_elevated,
-            palette.accent_blue,
-            t!("search.empty_title").to_string(),
-            t!("search.empty_hint").to_string(),
-        )
-    };
+fn render_slim_empty_state(palette: &ThemePalette) -> AnyElement {
+    let title = t!("search.empty_title").to_string();
+    let hint = t!("search.empty_hint").to_string();
 
     div()
         .size_full()
-        .rounded(px(10.0))
+        .rounded(px(LayoutSpec::RIGHT_SURFACE_RADIUS))
         .bg(palette.bg_surface)
+        .shadow(palette.card_shadow())
         .px(px(20.0))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
             div()
-                .size(px(34.0))
-                .rounded(px(10.0))
-                .bg(badge_bg)
+                .size(px(44.0))
+                .rounded(px(12.0))
+                .bg(palette.bg_elevated)
+                .shadow(palette.card_shadow())
                 .flex()
                 .items_center()
                 .justify_center()
-                .font_family(mono_font_family())
-                .text_size(px(11.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(badge_fg)
-                .child(badge),
+                .child(brand_app_icon(26.0)),
         )
         .child(
             div()
@@ -4770,69 +4090,37 @@ mod tests {
     #[test]
     fn refreshed_active_index_follows_item_id_and_resets_on_invocation() {
         let keys = [
-            RowKey::Clip(ClipItemId(30)),
-            RowKey::Clip(ClipItemId(20)),
-            RowKey::Clip(ClipItemId(10)),
+            RowKey(ClipItemId(30)),
+            RowKey(ClipItemId(20)),
+            RowKey(ClipItemId(10)),
         ];
 
         // Empty list always clears selection.
         assert_eq!(
-            resolve_refreshed_active_index(&[], Some(0), Some(RowKey::Clip(ClipItemId(30))), false),
+            resolve_refreshed_active_index(&[], Some(0), Some(RowKey(ClipItemId(30))), false),
             None
         );
 
         // Fresh invocation / filter reset always jumps to row 0.
         assert_eq!(
-            resolve_refreshed_active_index(
-                &keys,
-                Some(2),
-                Some(RowKey::Clip(ClipItemId(10))),
-                true
-            ),
+            resolve_refreshed_active_index(&keys, Some(2), Some(RowKey(ClipItemId(10))), true),
             Some(0)
         );
 
         // New clip prepended at index 0: item 20 moved from index 0 -> 1, highlight follows ID.
         assert_eq!(
-            resolve_refreshed_active_index(
-                &keys,
-                Some(0),
-                Some(RowKey::Clip(ClipItemId(20))),
-                false
-            ),
+            resolve_refreshed_active_index(&keys, Some(0), Some(RowKey(ClipItemId(20))), false),
             Some(1)
         );
 
         // Deleted item missing from new list: stay at same slot (clamped to tail).
         assert_eq!(
-            resolve_refreshed_active_index(
-                &keys,
-                Some(1),
-                Some(RowKey::Clip(ClipItemId(99))),
-                false
-            ),
+            resolve_refreshed_active_index(&keys, Some(1), Some(RowKey(ClipItemId(99))), false),
             Some(1)
         );
         assert_eq!(
-            resolve_refreshed_active_index(
-                &keys,
-                Some(5),
-                Some(RowKey::Clip(ClipItemId(99))),
-                false
-            ),
+            resolve_refreshed_active_index(&keys, Some(5), Some(RowKey(ClipItemId(99))), false),
             Some(2)
-        );
-
-        // Vault entries are tracked by VaultEntryId as well.
-        let mixed = [RowKey::Vault(VaultEntryId(7)), RowKey::Clip(ClipItemId(30))];
-        assert_eq!(
-            resolve_refreshed_active_index(
-                &mixed,
-                Some(1),
-                Some(RowKey::Vault(VaultEntryId(7))),
-                false
-            ),
-            Some(0)
         );
     }
 

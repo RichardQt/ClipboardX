@@ -52,7 +52,6 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
                 "favorites" | "favorite" | "fav" | "star" | "starred" => {
                     type_filter = Some(FilterTab::Favorites)
                 }
-                "account" | "accounts" | "vault" => type_filter = Some(FilterTab::Accounts),
                 _ => free_tokens.push(token),
             }
         } else if let Some(val) = token.strip_prefix("app:")
@@ -372,7 +371,7 @@ fn extract_byte_window_snippet(text: &str, match_start: usize, match_end: usize)
 
 fn matches_filter_tab(item: &ClipSummary, tab: FilterTab) -> bool {
     match tab {
-        FilterTab::All | FilterTab::Accounts => true,
+        FilterTab::All => true,
         FilterTab::Text => matches!(item.kind, ClipKind::Text | ClipKind::RichText),
         FilterTab::Image => item.kind == ClipKind::Image,
         FilterTab::Code => matches!(

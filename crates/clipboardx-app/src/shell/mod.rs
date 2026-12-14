@@ -2307,6 +2307,13 @@ impl Render for AppWorkspaceView {
             .as_ref()
             .map_or_else(|| palette.window_shadows(), |style| style.shadows.clone());
 
+        let is_full_panel_shell = capsule_style.is_none();
+        let inner_radius = if is_full_panel_shell {
+            (shell_radius - 1.0).max(0.0)
+        } else {
+            shell_radius
+        };
+
         let mut shell_el = div()
             .id("clipboardx-window-shell")
             .font_family(crate::theme::ui_font_family())
@@ -2314,8 +2321,9 @@ impl Render for AppWorkspaceView {
             .bg(if let Some(style) = capsule_style {
                 style.rim_bg
             } else {
-                palette.bg_window.into()
+                palette.surface_rim_bg()
             })
+            .when(is_full_panel_shell, |el| el.p(px(1.0)))
             .shadow(shell_shadows)
             .on_mouse_down(
                 MouseButton::Left,
@@ -2340,7 +2348,8 @@ impl Render for AppWorkspaceView {
             .child(
                 div()
                     .size_full()
-                    .rounded(px(shell_radius))
+                    .rounded(px(inner_radius))
+                    .when(is_full_panel_shell, |el| el.bg(palette.bg_window))
                     .overflow_hidden()
                     .child(body),
             )
@@ -2615,7 +2624,8 @@ impl Render for SettingsHostView {
                     .size_full()
                     .font_family(crate::theme::ui_font_family())
                     .rounded(px(LayoutSpec::WINDOW_RADIUS))
-                    .bg(palette.bg_window)
+                    .p(px(1.0))
+                    .bg(palette.surface_rim_bg())
                     .shadow(palette.window_shadows())
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2656,7 +2666,8 @@ impl Render for SettingsHostView {
                     .child(
                         div()
                             .size_full()
-                            .rounded(px(LayoutSpec::WINDOW_RADIUS))
+                            .rounded(px(LayoutSpec::WINDOW_RADIUS - 1.0))
+                            .bg(palette.bg_window)
                             .overflow_hidden()
                             .child(self.settings.clone()),
                     ),

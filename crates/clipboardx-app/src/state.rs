@@ -15,7 +15,6 @@ use clipboardx_core::{
 use clipboardx_model::{
     AppConfig, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardXError,
     ForegroundWindowToken, HotkeyEventKind, PasteActionMode, PlatformBridge, SecretStore,
-    VaultEntry,
 };
 use clipboardx_ocr::{
     InstalledOcrPlugin, OcrPluginManager, native_provider, resolve_active_provider,
@@ -23,10 +22,9 @@ use clipboardx_ocr::{
 use clipboardx_platform::clipboard::ClipboardWatcherHandle;
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
-    AutofillAction, CaptureGate, DesktopPlatformBridge, DesktopSessionDiagnostics, HotkeyService,
+    CaptureGate, DesktopPlatformBridge, DesktopSessionDiagnostics, HotkeyService,
     HotkeyTriggerStateMachine, SelfWriteSuppressor, TrayAction, TrayService,
-    collect_session_diagnostics, execute_account_autofill, start_clipboard_watcher,
-    sync_launch_at_startup,
+    collect_session_diagnostics, start_clipboard_watcher, sync_launch_at_startup,
 };
 use clipboardx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore, crypto::CryptoKeys};
 use clipboardx_updater::cleanup_stale_backup;
@@ -111,7 +109,6 @@ pub struct AppRuntime {
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
     pub platform: Arc<DesktopPlatformBridge>,
     capture_gate: CaptureGate,
-    pub suppressor: SelfWriteSuppressor,
     pub paused: Arc<AtomicBool>,
     pub hotkey_service: Mutex<Option<HotkeyService>>,
     pub trigger_sm: Mutex<HotkeyTriggerStateMachine>,
@@ -242,7 +239,6 @@ impl AppRuntime {
             ocr_download_status,
             platform,
             capture_gate: gate,
-            suppressor,
             paused,
             hotkey_service: Mutex::new(None),
             trigger_sm: Mutex::new(HotkeyTriggerStateMachine::new()),
@@ -667,33 +663,6 @@ impl AppRuntime {
                 }
             });
         }
-    }
-
-    /// Runs vault credential autofill (or single-field paste) off the GPUI render thread
-    /// with RAII prior-clipboard snapshot restoration.
-    pub fn execute_vault_autofill(&self, entry: VaultEntry, action: AutofillAction) {
-        let cfg = self.snapshot_config();
-        let restore = cfg.restore_clipboard_after_autofill;
-        let token = self
-            .last_foreground
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        let platform = Arc::clone(&self.platform);
-        let suppressor = self.suppressor.clone();
-
-        thread::spawn(move || {
-            if let Err(err) = execute_account_autofill(
-                platform.as_ref(),
-                &suppressor,
-                token,
-                &entry,
-                action,
-                restore,
-            ) {
-                tracing::warn!(error = %err, "vault autofill failed");
-            }
-        });
     }
 
     /// Consumes and translates global hotkey state transitions cleanly.

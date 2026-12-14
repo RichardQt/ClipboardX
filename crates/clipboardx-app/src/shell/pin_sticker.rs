@@ -379,8 +379,6 @@ impl PinStickerView {
 
     fn render_image_sticker(
         &self,
-        w: f32,
-        h: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -394,8 +392,7 @@ impl PinStickerView {
         let mut root = div()
             .id("pin-image-body")
             .relative()
-            .w(px(w))
-            .h(px(h))
+            .size_full()
             .rounded(px(PIN_CARD_RADIUS))
             .overflow_hidden()
             .bg(palette.bg_surface)
@@ -524,8 +521,6 @@ impl PinStickerView {
 
     fn render_color_sticker(
         &self,
-        w: f32,
-        h: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -551,9 +546,8 @@ impl PinStickerView {
 
         div()
             .id("pin-color-body")
-            .w(px(w))
-            .h(px(h))
-            .rounded(px(PIN_CARD_RADIUS))
+            .size_full()
+            .rounded(px(PIN_CARD_RADIUS - 1.0))
             .bg(palette.bg_surface)
             .p(px(12.0))
             .flex()
@@ -623,10 +617,13 @@ impl PinStickerView {
                                 div()
                                     .id("pin-color-close")
                                     .cursor_pointer()
-                                    .size(px(18.0))
-                                    .rounded(px(5.0))
+                                    .size(px(19.0))
+                                    .rounded(px(6.0))
                                     .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .hover(|s| {
+                                        s.bg(palette.accent_red_soft())
+                                            .text_color(palette.accent_red)
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -674,8 +671,6 @@ impl PinStickerView {
 
     fn render_note_sticker(
         &self,
-        w: f32,
-        h: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -774,9 +769,8 @@ impl PinStickerView {
 
         div()
             .id("pin-note-body")
-            .w(px(w))
-            .h(px(h))
-            .rounded(px(PIN_CARD_RADIUS))
+            .size_full()
+            .rounded(px(PIN_CARD_RADIUS - 1.0))
             .bg(palette.bg_surface)
             .p(px(10.0))
             .flex()
@@ -833,12 +827,13 @@ impl PinStickerView {
                                         .cursor_pointer()
                                         .px(px(7.0))
                                         .py(px(2.0))
-                                        .rounded(px(5.0))
+                                        .rounded(px(5.5))
                                         .bg(palette.accent_blue)
+                                        .hover(|s| s.bg(palette.accent_blue_hover()))
                                         .text_size(px(9.5))
                                         .line_height(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(gpui_kit::white())
+                                        .text_color(palette.accent_on_primary)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.copy_plain_snippet(sel_str.clone(), cx);
                                         }))
@@ -851,8 +846,9 @@ impl PinStickerView {
                                     .cursor_pointer()
                                     .px(px(7.0))
                                     .py(px(2.0))
-                                    .rounded(px(5.0))
+                                    .rounded(px(5.5))
                                     .bg(palette.accent_blue_soft)
+                                    .hover(|s| s.bg(palette.accent_blue_soft_hover()))
                                     .text_size(px(9.5))
                                     .line_height(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
@@ -866,10 +862,13 @@ impl PinStickerView {
                                 div()
                                     .id("pin-note-close")
                                     .cursor_pointer()
-                                    .size(px(18.0))
-                                    .rounded(px(5.0))
+                                    .size(px(19.0))
+                                    .rounded(px(6.0))
                                     .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .hover(|s| {
+                                        s.bg(palette.accent_red_soft())
+                                            .text_color(palette.accent_red)
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -932,14 +931,16 @@ impl Render for PinStickerView {
         let (w, h) = self.visual_size();
 
         let card: AnyElement = match self.payload.item.summary.kind {
-            ClipKind::Image => self.render_image_sticker(w, h, &palette, cx),
+            ClipKind::Image => self.render_image_sticker(&palette, cx),
             ClipKind::Text | ClipKind::RichText
                 if self.payload.item.summary.subtype == SmartSubtype::Color =>
             {
-                self.render_color_sticker(w, h, &palette, cx)
+                self.render_color_sticker(&palette, cx)
             }
-            _ => self.render_note_sticker(w, h, &palette, cx),
+            _ => self.render_note_sticker(&palette, cx),
         };
+
+        let is_image = self.payload.item.summary.kind == ClipKind::Image;
 
         div()
             .id(SharedString::from(format!(
@@ -958,6 +959,7 @@ impl Render for PinStickerView {
                     .w(px(w))
                     .h(px(h))
                     .rounded(px(PIN_CARD_RADIUS))
+                    .when(!is_image, |el| el.p(px(1.0)).bg(palette.surface_rim_bg()))
                     .shadow(palette.window_shadows())
                     .opacity(self.opacity)
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -970,7 +972,17 @@ impl Render for PinStickerView {
                     .on_mouse_move(cx.listener(Self::handle_card_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_card_mouse_up))
                     .on_scroll(cx.listener(Self::handle_scroll_wheel))
-                    .child(card),
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(if is_image {
+                                PIN_CARD_RADIUS
+                            } else {
+                                PIN_CARD_RADIUS - 1.0
+                            }))
+                            .overflow_hidden()
+                            .child(card),
+                    ),
             )
     }
 }

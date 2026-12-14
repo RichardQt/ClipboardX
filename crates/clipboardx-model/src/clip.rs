@@ -132,7 +132,6 @@ impl SmartSubtype {
 pub enum FilterTab {
     #[default]
     All,
-    Accounts,
     Text,
     Image,
     Code,
@@ -146,7 +145,6 @@ impl FilterTab {
     pub const ALL_FULL: &'static [Self] = &[
         Self::All,
         Self::Favorites,
-        Self::Accounts,
         Self::Text,
         Self::Image,
         Self::Code,
@@ -158,7 +156,6 @@ impl FilterTab {
     pub const ALL_SLIM: &'static [Self] = &[
         Self::All,
         Self::Favorites,
-        Self::Accounts,
         Self::Text,
         Self::Image,
         Self::Code,
@@ -167,7 +164,6 @@ impl FilterTab {
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::All => "filter.all",
-            Self::Accounts => "filter.accounts",
             Self::Text => "filter.text",
             Self::Image => "filter.image",
             Self::Code => "filter.code",
@@ -307,8 +303,8 @@ mod tests {
 
     #[test]
     fn filter_tabs_cover_full_and_slim_modes() {
-        assert_eq!(FilterTab::ALL_FULL.len(), 8);
-        assert_eq!(FilterTab::ALL_SLIM.len(), 6);
+        assert_eq!(FilterTab::ALL_FULL.len(), 7);
+        assert_eq!(FilterTab::ALL_SLIM.len(), 5);
         assert_eq!(FilterTab::ALL_FULL[1], FilterTab::Favorites);
         assert_eq!(FilterTab::ALL_SLIM[1], FilterTab::Favorites);
     }

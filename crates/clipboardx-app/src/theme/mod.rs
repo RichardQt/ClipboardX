@@ -2,7 +2,10 @@ use std::borrow::Cow;
 
 use clipboardx_model::{AppConfig, RgbHex, ThemeId, ThemeMode, ThemeTokens};
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
-use gpui_kit::{App, BoxShadow, FontWeight, Hsla, Rgba, Window, WindowAppearance, point, px};
+use gpui_kit::{
+    App, Background, BoxShadow, FontWeight, Hsla, Rgba, Window, WindowAppearance,
+    linear_color_stop, linear_gradient, point, px,
+};
 
 /// Embedded Fira Code static font weights for monospace rendering.
 const FIRA_CODE_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/FiraCode-Regular.ttf");
@@ -215,6 +218,262 @@ impl ThemePalette {
     pub fn accent_blue_soft_hover(&self) -> Hsla {
         let boost = if self.is_dark { 0.18 } else { 0.14 };
         lerp_hsla(self.accent_blue_soft, self.accent_blue, boost)
+    }
+
+    /// Hover surface for primary solid accent CTAs derived from SSOT tokens.
+    pub fn accent_blue_hover(&self) -> Hsla {
+        if self.is_dark {
+            lerp_hsla(self.accent_blue, rgba_white(1.0), 0.10)
+        } else {
+            lerp_hsla(self.accent_blue, rgba_black(1.0), 0.10)
+        }
+    }
+
+    /// Soft destructive tint for danger button hovers and confirmation pills.
+    pub fn accent_red_soft(&self) -> Hsla {
+        let mix_t = if self.is_dark { 0.22 } else { 0.13 };
+        lerp_hsla(self.bg_surface, self.accent_red, mix_t)
+    }
+
+    /// Hover surface for amber-tinted pills (favorites, vault badges).
+    pub fn accent_amber_soft_hover(&self) -> Hsla {
+        let boost = if self.is_dark { 0.18 } else { 0.14 };
+        lerp_hsla(self.accent_amber_soft, self.accent_amber, boost)
+    }
+
+    /// Concentric 0px-border top-specular rim gradient for floating windows, popovers, and menus.
+    /// Produces a crisp macOS top catch-light in Dark mode and a subtle porcelain edge in Light mode.
+    pub fn surface_rim_bg(&self) -> Background {
+        if self.is_dark {
+            let top = lerp_hsla(self.bg_hover, rgba_white(1.0), 0.18);
+            let bottom = lerp_hsla(self.bg_window, rgba_white(1.0), 0.05);
+            linear_gradient(
+                180.0,
+                linear_color_stop(top, 0.0),
+                linear_color_stop(bottom, 1.0),
+            )
+        } else {
+            let top = lerp_hsla(self.bg_window, self.text_primary, 0.055);
+            let bottom = lerp_hsla(self.bg_window, self.text_primary, 0.095);
+            linear_gradient(
+                180.0,
+                linear_color_stop(top, 0.0),
+                linear_color_stop(bottom, 1.0),
+            )
+        }
+    }
+
+    /// Featherlight macOS Inspector surface lift for elevated `bg_surface` cards over `bg_window`.
+    pub fn card_shadow(&self) -> Vec<BoxShadow> {
+        if self.is_dark {
+            vec![
+                BoxShadow {
+                    color: rgba_black(0.24),
+                    offset: point(px(0.0), px(1.5)),
+                    blur_radius: px(4.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba_black(0.14),
+                    offset: point(px(0.0), px(0.5)),
+                    blur_radius: px(1.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        } else {
+            let mut tint = self.text_primary;
+            vec![
+                BoxShadow {
+                    color: {
+                        tint.a = 0.055;
+                        tint
+                    },
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(7.0),
+                    spread_radius: px(-1.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: {
+                        tint.a = 0.045;
+                        tint
+                    },
+                    offset: point(px(0.0), px(0.5)),
+                    blur_radius: px(1.5),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        }
+    }
+
+    /// Elevated floating shadow stack for context menus, group popovers, and tray menus.
+    pub fn popover_shadows(&self) -> Vec<BoxShadow> {
+        if self.is_dark {
+            vec![
+                BoxShadow {
+                    color: rgba_black(0.46),
+                    offset: point(px(0.0), px(10.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(-4.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba_black(0.32),
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(6.0),
+                    spread_radius: px(-1.0),
+                    inset: false,
+                },
+            ]
+        } else {
+            let mut tint = self.text_primary;
+            vec![
+                BoxShadow {
+                    color: {
+                        tint.a = 0.14;
+                        tint
+                    },
+                    offset: point(px(0.0), px(10.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(-5.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: {
+                        tint.a = 0.08;
+                        tint
+                    },
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(5.0),
+                    spread_radius: px(-1.0),
+                    inset: false,
+                },
+            ]
+        }
+    }
+
+    /// Active pill fill for Apple macOS-style segmented controls (`NSSegmentedControl`).
+    pub fn segmented_thumb_bg(&self) -> Hsla {
+        if self.is_dark {
+            lerp_hsla(self.bg_elevated, self.bg_hover, 0.55)
+        } else {
+            self.bg_surface
+        }
+    }
+
+    /// Subtle contact elevation under an active segmented-control thumb pill.
+    pub fn segmented_thumb_shadow(&self) -> Vec<BoxShadow> {
+        if self.is_dark {
+            vec![BoxShadow {
+                color: rgba_black(0.32),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(2.5),
+                spread_radius: px(0.0),
+                inset: false,
+            }]
+        } else {
+            let mut tint = self.text_primary;
+            vec![
+                BoxShadow {
+                    color: {
+                        tint.a = 0.09;
+                        tint
+                    },
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(2.5),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: {
+                        tint.a = 0.04;
+                        tint
+                    },
+                    offset: point(px(0.0), px(0.5)),
+                    blur_radius: px(1.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        }
+    }
+
+    /// Accessible neutral track color for an inactive Apple-style toggle switch.
+    pub fn toggle_track_off(&self) -> Hsla {
+        if self.is_dark {
+            lerp_hsla(self.bg_elevated, self.text_muted, 0.22)
+        } else {
+            lerp_hsla(self.bg_elevated, self.text_muted, 0.24)
+        }
+    }
+
+    /// Delicate tactile drop shadow beneath an Apple-style circular toggle switch knob.
+    pub fn toggle_knob_shadow(&self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: rgba_black(if self.is_dark { 0.38 } else { 0.18 }),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(2.5),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba_black(if self.is_dark { 0.22 } else { 0.08 }),
+                offset: point(px(0.0), px(0.5)),
+                blur_radius: px(1.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Tactile accent shadow beneath primary action CTAs (Paste / Autofill / Save).
+    pub fn primary_cta_shadow(&self) -> Vec<BoxShadow> {
+        let mut glow = self.accent_blue;
+        glow.a = if self.is_dark { 0.30 } else { 0.24 };
+        vec![
+            BoxShadow {
+                color: glow,
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(7.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba_black(if self.is_dark { 0.26 } else { 0.08 }),
+                offset: point(px(0.0), px(0.5)),
+                blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Micro-keycap background for shortcut hints (`^1`..`^9`), adapting cleanly to active rows.
+    pub fn keycap_bg(&self, on_selected_row: bool) -> Hsla {
+        if on_selected_row {
+            if self.is_dark {
+                lerp_hsla(self.bg_selected, rgba_white(1.0), 0.10)
+            } else {
+                self.bg_surface
+            }
+        } else {
+            self.bg_elevated
+        }
+    }
+
+    /// Subtle micro-keycap contact shadow for shortcut badges and keyboard pills.
+    pub fn keycap_shadow(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: rgba_black(if self.is_dark { 0.24 } else { 0.07 }),
+            offset: point(px(0.0), px(0.5)),
+            blur_radius: px(1.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]
     }
 
     /// Smoothly interpolates every semantic color token between two themes for the
@@ -447,6 +706,16 @@ fn rgba_black(alpha: f32) -> Hsla {
     .into()
 }
 
+fn rgba_white(alpha: f32) -> Hsla {
+    Rgba {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: alpha,
+    }
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +774,21 @@ mod tests {
         assert!(direct.is_some());
         assert_eq!(direct, from_meta);
         assert!(extract_color_swatch_hsla("not a color", "{}").is_none());
+    }
+
+    #[test]
+    fn apple_optical_elevation_helpers_stay_non_inset_across_all_themes() {
+        for id in ThemeId::ALL {
+            let p = ThemePalette::from_theme_id(*id);
+            assert!(p.card_shadow().iter().all(|s| !s.inset));
+            assert!(p.popover_shadows().iter().all(|s| !s.inset));
+            assert!(p.segmented_thumb_shadow().iter().all(|s| !s.inset));
+            assert!(p.toggle_knob_shadow().iter().all(|s| !s.inset));
+            assert!(p.primary_cta_shadow().iter().all(|s| !s.inset));
+            assert!(p.keycap_shadow().iter().all(|s| !s.inset));
+            assert_ne!(p.accent_blue_hover(), p.accent_blue);
+            assert_ne!(p.accent_red_soft(), p.bg_surface);
+            assert_ne!(p.toggle_track_off(), p.accent_blue);
+        }
     }
 }
